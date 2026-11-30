@@ -21,6 +21,7 @@ import {
   updateMultipleLeads,
   getStats, 
   getLeadById, 
+  flushPendingLeadsDiskSync,
   getCoordinators,
   findBestMatchingLeadByPhone,
   hasAssignedCoordinator,
@@ -1702,6 +1703,7 @@ app.post('/api/leads/bulk-assign', async (req, res) => {
     res.json({
       success: true,
       updatedCount,
+      updatedLeads: modifiedLeads.map(l => projectLeadForTab(l, 'list', false)),
       message: `Successfully re-assigned ${updatedCount} candidate(s) to ${targetCoord || 'Unassigned'}`
     });
   } catch (err: any) {
@@ -3036,6 +3038,7 @@ app.put('/api/leads/:id', async (req, res) => {
       lead.updatedAt = new Date().toISOString();
       return lead;
     }, {
+      skipRemotePull: auditSourceView === 'spreadsheet' || auditSourceView === 'pipeline_board',
       auditMeta: {
         actor: auditActor,
         sourceView: auditSourceView
@@ -3867,6 +3870,18 @@ app.post('/api/whatsapp/templates/sync', async (req, res) => {
 // POST mark all WhatsApp messages for a lead as read
 app.post('/api/leads/:id/read', async (req, res) => {
   try {
+    const existing = await getLeadById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Lead not found' });
+      return;
+    }
+
+    const hasUnread = Array.isArray(existing.messages) && existing.messages.some(m => m && m.sender === 'lead' && m.status !== 'read');
+    if (!hasUnread) {
+      res.json({ success: true, lead: existing });
+      return;
+    }
+
     const updatedLead = await updateSingleLead(req.params.id, (lead) => {
       let changed = false;
       if (Array.isArray(lead.messages)) {
@@ -3881,7 +3896,7 @@ app.post('/api/leads/:id/read', async (req, res) => {
         lead.updatedAt = new Date().toISOString();
       }
       return lead;
-    });
+    }, { skipRemotePull: true, allowDeferredSync: true });
 
     if (!updatedLead) {
       res.status(404).json({ error: 'Lead not found' });
@@ -3905,18 +3920,10 @@ app.post('/api/leads/:id/messages', async (req, res) => {
     const isMedia = msgType !== 'text';
     const messageText = (text || '').trim() || (msgType === 'image' ? 'Sent an image' : msgType === 'pdf' ? 'Sent a PDF document' : 'Sent a document');
 
-    const leads = await getLeads(false);
-    let idx = leads.findIndex(l => l.id === req.params.id);
-    let lead = idx !== -1 ? leads[idx] : null;
+    const lead = await getLeadById(req.params.id);
     if (!lead) {
-      const fallbackLead = await getLeadById(req.params.id);
-      if (fallbackLead) {
-        lead = fallbackLead;
-        leads.push(fallbackLead);
-      } else {
-        res.status(404).json({ error: 'Lead not found' });
-        return;
-      }
+      res.status(404).json({ error: 'Lead not found' });
+      return;
     }
 
     // Reject sending messages to blocked candidates
@@ -3957,8 +3964,10 @@ app.post('/api/leads/:id/messages', async (req, res) => {
     };
     let matchedTemplate: any = null;
     if (isOutbound && lead.phone) {
-      const templates = await getWhatsAppTemplates().catch(() => DEFAULT_WHATSAPP_TEMPLATES);
-      matchedTemplate = templates.find(t => t.id === templateName || t.title === templateName);
+      if (templateName) {
+        const templates = await getWhatsAppTemplates().catch(() => DEFAULT_WHATSAPP_TEMPLATES);
+        matchedTemplate = templates.find(t => t.id === templateName || t.title === templateName);
+      }
 
       deliveryResult = await sendWhatsAppMessage(
         lead.phone,
@@ -4020,7 +4029,7 @@ app.post('/api/leads/:id/messages', async (req, res) => {
 
       targetLead.updatedAt = new Date().toISOString();
       return targetLead;
-    });
+    }, { skipRemotePull: true });
 
     // Transition outbound message to 'delivered' in background after 1.5 seconds if not failed and not using real Meta API
     if (isOutboundSender && !isFailed && deliveryResult?.channel !== 'meta_cloud_api') {
@@ -4034,7 +4043,7 @@ app.post('/api/leads/:id/messages', async (req, res) => {
               latestLead.messages[mIdx].status = 'delivered';
             }
             return latestLead;
-          });
+          }, { skipRemotePull: true, allowDeferredSync: true });
         } catch (err) {
           console.error('Error transitioning message to delivered:', err);
         }
@@ -9359,5 +9368,21 @@ async function startServer() {
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
 }
+
+const handleGracefulShutdown = () => {
+  try {
+    flushPendingLeadsDiskSync();
+  } catch {}
+};
+
+process.on('beforeExit', handleGracefulShutdown);
+process.on('SIGINT', () => {
+  handleGracefulShutdown();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  handleGracefulShutdown();
+  process.exit(0);
+});
 
 startServer();

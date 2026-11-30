@@ -902,6 +902,24 @@ export default function App() {
     setSelectedLead(prev => (prev && prev.id === updatedLead.id ? { ...prev, ...updatedLead } : prev));
   }, []);
 
+  // Handle in-place bulk lead updates (e.g. bulk coordinator assignment) without full CRM reload
+  const handleBulkLeadsUpdated = useCallback((updatedLeadsList: Lead[]) => {
+    if (!Array.isArray(updatedLeadsList) || updatedLeadsList.length === 0) return;
+    const byId = new Map<string, Lead>();
+    updatedLeadsList.forEach(l => {
+      if (l && l.id) byId.set(l.id, l);
+    });
+    setLeads(prev => prev.map(l => {
+      const updated = byId.get(l.id);
+      return updated ? { ...l, ...updated } : l;
+    }));
+    setSelectedLead(prev => {
+      if (!prev) return prev;
+      const updated = byId.get(prev.id);
+      return updated ? { ...prev, ...updated } : prev;
+    });
+  }, []);
+
   // Subscribe to durable Retry Outbox + auto-flush every 15s and on browser online event
   useEffect(() => {
     const syncItems = () => setOutboxItems(getOutboxItems());
@@ -1613,7 +1631,9 @@ export default function App() {
                     onDeleteLead={handleDeleteLead}
                     userRole={userRole}
                     currentAgentId={currentAgentId}
-                    onRefreshData={() => pullCrmData(true, true)}
+                    onRefreshData={() => pullCrmData(true, false)}
+                    onLeadUpdated={handleSingleLeadUpdated}
+                    onLeadsBulkUpdated={handleBulkLeadsUpdated}
                     coordinators={coordinatorsList}
                     totalLeadsCount={totalLeadsCount}
                     totalPagesCount={totalPagesCount}
@@ -1641,7 +1661,7 @@ export default function App() {
                   positions={positions}
                   onUpdatePositions={handleUpdatePositions}
                   projects={projects}
-                  onRefreshData={() => pullCrmData(false, true)}
+                  onRefreshData={() => pullCrmData(false, false)}
                   onLeadUpdated={handleSingleLeadUpdated}
                   isRefreshing={isRefreshing}
                 />
@@ -1654,7 +1674,7 @@ export default function App() {
                   <CampaignAnalytics 
                     stats={stats} 
                     leads={leads} 
-                    onRefreshData={() => pullCrmData(true, true)} 
+                    onRefreshData={() => pullCrmData(true, false)} 
                     userRole={userRole}
                     currentAgentId={currentAgentId}
                     onSelectLead={setSelectedLead}

@@ -16,6 +16,8 @@ interface LeadListProps {
   userRole: 'admin' | 'agent';
   currentAgentId: string;
   onRefreshData?: () => void;
+  onLeadUpdated?: (lead: Lead) => void;
+  onLeadsBulkUpdated?: (leads: Lead[]) => void;
   coordinators?: Coordinator[];
 
   // Server-side pagination & filter overrides
@@ -43,6 +45,8 @@ export default function LeadList({
   userRole, 
   currentAgentId,
   onRefreshData,
+  onLeadUpdated,
+  onLeadsBulkUpdated,
   coordinators = [],
   totalLeadsCount = 0,
   totalPagesCount = 1,
@@ -980,10 +984,15 @@ export default function LeadList({
         throw new Error(errData.error || 'Failed to re-assign selected leads');
       }
 
+      const data = await res.json().catch(() => ({}));
       const count = selectedLeadIds.length;
       setSelectedLeadIds([]);
       setBulkCoordinator('');
-      onRefreshData();
+      if (Array.isArray(data.updatedLeads) && onLeadsBulkUpdated) {
+        onLeadsBulkUpdated(data.updatedLeads);
+      } else if (onRefreshData) {
+        onRefreshData();
+      }
       console.log(`[Bulk Re-assignment] Successfully assigned ${count} leads.`);
     } catch (err: any) {
       console.error('[Bulk Re-assignment] Error:', err);
@@ -1067,7 +1076,12 @@ export default function LeadList({
         body: JSON.stringify(payload)
       });
       if (res.ok) {
-        if (onRefreshData) onRefreshData();
+        const savedLead = await res.json().catch(() => null);
+        if (savedLead && savedLead.id && onLeadUpdated) {
+          onLeadUpdated(savedLead);
+        } else if (onRefreshData) {
+          onRefreshData();
+        }
       } else {
         const errJson = await res.json().catch(() => ({}));
         console.error('Spreadsheet inline update rejected:', errJson);

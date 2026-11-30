@@ -123,14 +123,16 @@ export function getLeadChangesSince(sinceVersion: number): {
 let leadsDiskTimer: NodeJS.Timeout | null = null;
 let isLeadsDiskWriting = false;
 let queuedLeadsData: Lead[] | null = null;
+let lastLeadsBackupWriteTime = 0;
+let lastLeadsSnapshotWriteTime = 0;
 
 export function scheduleLeadsDiskPersistence(leads: Lead[]): void {
-  queuedLeadsData = leads;
+  queuedLeadsData = leads.slice();
   if (leadsDiskTimer) return;
   leadsDiskTimer = setTimeout(() => {
     leadsDiskTimer = null;
     flushLeadsDiskPersistence();
-  }, 800);
+  }, 400);
 }
 
 export function flushLeadsDiskPersistence(): void {
@@ -146,18 +148,121 @@ export function flushLeadsDiskPersistence(): void {
     if (err) {
       console.error('[AsyncLeadsDisk] Write error:', err);
       isLeadsDiskWriting = false;
+      if (queuedLeadsData) flushLeadsDiskPersistence();
       return;
     }
     fs.rename(tempPath, DATA_FILE, (renameErr) => {
-      isLeadsDiskWriting = false;
       if (renameErr) {
         console.error('[AsyncLeadsDisk] Rename error:', renameErr);
+      } else {
+        const now = Date.now();
+        if (now - lastLeadsBackupWriteTime > 120000) {
+          lastLeadsBackupWriteTime = now;
+          fs.writeFile(`${DATA_FILE}.bak`, serialized, 'utf-8', () => {});
+        }
+        if (dataToWrite.length > 50 && now - lastLeadsSnapshotWriteTime > 1800000) {
+          lastLeadsSnapshotWriteTime = now;
+          const snapshotPath = path.join(BACKUP_DIR, 'leads_snapshot.json');
+          fs.writeFile(snapshotPath, serialized, 'utf-8', () => {});
+        }
       }
+      isLeadsDiskWriting = false;
       if (queuedLeadsData) {
         flushLeadsDiskPersistence();
       }
     });
   });
+}
+
+// In-memory baseline cache + async debounced disk persistence for DATA_FILE_SYNCED (leads_last_synced.json)
+let syncedLeadsCache: Lead[] | null = null;
+let syncedLeadsIndexMap: Map<string, number> | null = null;
+let syncedDiskTimer: NodeJS.Timeout | null = null;
+let isSyncedDiskWriting = false;
+let queuedSyncedData: Lead[] | null = null;
+let lastSyncedBackupWriteTime = 0;
+
+function rebuildSyncedIndexMap(list: Lead[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (let i = 0; i < list.length; i++) {
+    const l = list[i];
+    if (l && l.id) map.set(l.id, i);
+  }
+  return map;
+}
+
+function getSyncedLeadsCached(): Lead[] {
+  if (!syncedLeadsCache) {
+    syncedLeadsCache = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
+    syncedLeadsIndexMap = rebuildSyncedIndexMap(syncedLeadsCache);
+  }
+  return syncedLeadsCache;
+}
+
+function scheduleSyncedLeadsDiskPersistence(): void {
+  if (!syncedLeadsCache) return;
+  queuedSyncedData = syncedLeadsCache.slice();
+  if (syncedDiskTimer) return;
+  syncedDiskTimer = setTimeout(() => {
+    syncedDiskTimer = null;
+    flushSyncedLeadsDiskPersistence();
+  }, 800);
+}
+
+function flushSyncedLeadsDiskPersistence(): void {
+  if (!queuedSyncedData || isSyncedDiskWriting) return;
+  const dataToWrite = queuedSyncedData;
+  queuedSyncedData = null;
+  isSyncedDiskWriting = true;
+
+  const tempPath = `${DATA_FILE_SYNCED}.tmp.${Date.now()}.${Math.random().toString(36).substring(2, 6)}`;
+  const serialized = JSON.stringify(dataToWrite);
+
+  fs.writeFile(tempPath, serialized, 'utf-8', (err) => {
+    if (err) {
+      console.error('[AsyncSyncedDisk] Write error:', err);
+      isSyncedDiskWriting = false;
+      if (queuedSyncedData) flushSyncedLeadsDiskPersistence();
+      return;
+    }
+    fs.rename(tempPath, DATA_FILE_SYNCED, (renameErr) => {
+      if (renameErr) {
+        console.error('[AsyncSyncedDisk] Rename error:', renameErr);
+      } else if (Date.now() - lastSyncedBackupWriteTime > 120000) {
+        lastSyncedBackupWriteTime = Date.now();
+        fs.writeFile(`${DATA_FILE_SYNCED}.bak`, serialized, 'utf-8', () => {});
+      }
+      isSyncedDiskWriting = false;
+      if (queuedSyncedData) {
+        flushSyncedLeadsDiskPersistence();
+      }
+    });
+  });
+}
+
+function setSyncedLeadsSnapshot(leads: Lead[]): void {
+  syncedLeadsCache = leads.slice();
+  syncedLeadsIndexMap = rebuildSyncedIndexMap(syncedLeadsCache);
+  scheduleSyncedLeadsDiskPersistence();
+}
+
+function upsertSyncedLeadsSnapshot(updatedLeads: Lead[]): void {
+  if (!updatedLeads || updatedLeads.length === 0) return;
+  const list = getSyncedLeadsCached();
+  if (!syncedLeadsIndexMap) {
+    syncedLeadsIndexMap = rebuildSyncedIndexMap(list);
+  }
+  for (const lead of updatedLeads) {
+    if (!lead || !lead.id) continue;
+    const idx = syncedLeadsIndexMap.get(lead.id);
+    if (idx !== undefined) {
+      list[idx] = lead;
+    } else {
+      list.push(lead);
+      syncedLeadsIndexMap.set(lead.id, list.length - 1);
+    }
+  }
+  scheduleSyncedLeadsDiskPersistence();
 }
 
 /**
@@ -309,6 +414,20 @@ class DatabaseMutex {
 
 export const dbMutex = new DatabaseMutex();
 
+// Per-lead async lock so concurrent edits to DIFFERENT leads run in parallel without blocking each other
+const perLeadLockQueues = new Map<string, Promise<any>>();
+async function runWithLeadLock<T>(leadId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = perLeadLockQueues.get(leadId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.finally(() => {
+    if (perLeadLockQueues.get(leadId) === cleanup) {
+      perLeadLockQueues.delete(leadId);
+    }
+  });
+  perLeadLockQueues.set(leadId, cleanup);
+  return next;
+}
+
 // Initialize client-side Firebase Firestore with standard Web SDK
 // This bypasses GCP Service Account IAM permissions propagation issues on shared databases!
 let db: any = null;
@@ -345,10 +464,54 @@ let quotaLimitExceeded = false;
 const DIRTY_LEADS_FILE = path.join(DATA_DIR, 'dirty_leads.json');
 const dirtyLeadIds = new Set<string>(safeReadJsonSync<string[]>(DIRTY_LEADS_FILE, []));
 let isFlushingDirtyLeads = false;
+let dirtyLeadsDiskTimer: NodeJS.Timeout | null = null;
+let dirtyLeadsFlushNeeded = false;
 
 function persistDirtyLeadIds() {
+  dirtyLeadsFlushNeeded = true;
+  if (dirtyLeadsDiskTimer) return;
+  dirtyLeadsDiskTimer = setTimeout(() => {
+    dirtyLeadsDiskTimer = null;
+    if (!dirtyLeadsFlushNeeded) return;
+    dirtyLeadsFlushNeeded = false;
+    const payload = JSON.stringify(Array.from(dirtyLeadIds));
+    const tmp = `${DIRTY_LEADS_FILE}.tmp.${Date.now()}`;
+    fs.writeFile(tmp, payload, 'utf-8', (err) => {
+      if (!err) {
+        fs.rename(tmp, DIRTY_LEADS_FILE, () => {});
+      }
+    });
+  }, 150);
+}
+
+export function flushPendingLeadsDiskSync(): void {
   try {
-    safeWriteJsonSync(DIRTY_LEADS_FILE, Array.from(dirtyLeadIds));
+    if (leadsDiskTimer) {
+      clearTimeout(leadsDiskTimer);
+      leadsDiskTimer = null;
+    }
+    if (queuedLeadsData) {
+      const toWrite = queuedLeadsData;
+      queuedLeadsData = null;
+      safeWriteJsonSync(DATA_FILE, toWrite);
+    }
+    if (syncedDiskTimer) {
+      clearTimeout(syncedDiskTimer);
+      syncedDiskTimer = null;
+    }
+    if (queuedSyncedData) {
+      const toWrite = queuedSyncedData;
+      queuedSyncedData = null;
+      safeWriteJsonSync(DATA_FILE_SYNCED, toWrite);
+    }
+    if (dirtyLeadsDiskTimer) {
+      clearTimeout(dirtyLeadsDiskTimer);
+      dirtyLeadsDiskTimer = null;
+    }
+    if (dirtyLeadsFlushNeeded) {
+      dirtyLeadsFlushNeeded = false;
+      safeWriteJsonSync(DIRTY_LEADS_FILE, Array.from(dirtyLeadIds));
+    }
   } catch {}
 }
 
@@ -365,6 +528,27 @@ export function clearLeadDirty(id: string) {
   if (dirtyLeadIds.delete(id)) {
     persistDirtyLeadIds();
   }
+}
+
+export function markLeadsDirtyBulk(ids: string[]) {
+  let changed = false;
+  for (const id of ids) {
+    if (id && !dirtyLeadIds.has(id)) {
+      dirtyLeadIds.add(id);
+      changed = true;
+    }
+  }
+  if (changed) persistDirtyLeadIds();
+}
+
+export function clearLeadsDirtyBulk(ids: string[]) {
+  let changed = false;
+  for (const id of ids) {
+    if (id && dirtyLeadIds.delete(id)) {
+      changed = true;
+    }
+  }
+  if (changed) persistDirtyLeadIds();
 }
 
 async function verifyDatabaseAccess(): Promise<boolean> {
@@ -966,12 +1150,12 @@ export async function flushPendingAuditLogs(): Promise<number> {
   return flushed;
 }
 
-async function writeLeadAuditEntries(
+function buildLeadAuditEntries(
   prevLead: Lead | null,
   nextLead: Lead,
   actor = 'System',
   sourceView = 'crm'
-): Promise<void> {
+): LeadAuditEntry[] {
   const nowIso = new Date().toISOString();
   const entries: LeadAuditEntry[] = [];
 
@@ -983,7 +1167,6 @@ async function writeLeadAuditEntries(
     const nextVal = nextRaw === undefined || nextRaw === null ? '' : String(nextRaw);
 
     if (prevLead === null) {
-      // Initial enrollment: log non-empty remarks/stage/assignedTo
       if (nextVal !== '' && (field !== 'isDeleted' || nextVal === 'true')) {
         entries.push(sanitizeAuditEntryForFirestore({
           id: `audit_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1013,27 +1196,43 @@ async function writeLeadAuditEntries(
       }));
     }
   }
+  return entries;
+}
 
-  if (entries.length === 0) return;
+function commitAuditEntriesInBackground(entries: LeadAuditEntry[]): void {
+  if (!entries || entries.length === 0) return;
 
-  // 1. Always write synchronously to local immutable audit ledger
+  // 1. Always write synchronously to fast append-only local immutable audit ledger (<1ms)
   appendJsonlEntries(LEAD_AUDIT_FILE, entries);
 
-  // 2. Write append-only audit records to Firestore (queue locally if transient error)
-  if (db) {
-    try {
-      const batch = writeBatch(db);
-      entries.forEach(entry => {
-        batch.set(doc(db, 'lead_audit_logs', entry.id), cleanForFirestore(entry));
-      });
-      await runWithTimeout(batch.commit(), 8000);
-    } catch (err: any) {
-      logFirestoreDiagnostic(err, OperationType.CREATE, 'lead_audit_logs');
-      appendJsonlEntries(PENDING_AUDIT_FILE, entries);
-    }
-  } else {
+  // 2. Push to Firestore asynchronously in background so interactive requests return immediately
+  if (!db) {
     appendJsonlEntries(PENDING_AUDIT_FILE, entries);
+    return;
   }
+
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+    const chunk = entries.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach(entry => {
+      batch.set(doc(db, 'lead_audit_logs', entry.id), cleanForFirestore(entry));
+    });
+    runWithTimeout(batch.commit(), 8000).catch((err: any) => {
+      logFirestoreDiagnostic(err, OperationType.CREATE, 'lead_audit_logs');
+      appendJsonlEntries(PENDING_AUDIT_FILE, chunk);
+    });
+  }
+}
+
+async function writeLeadAuditEntries(
+  prevLead: Lead | null,
+  nextLead: Lead,
+  actor = 'System',
+  sourceView = 'crm'
+): Promise<void> {
+  const entries = buildLeadAuditEntries(prevLead, nextLead, actor, sourceView);
+  commitAuditEntriesInBackground(entries);
 }
 
 export async function getLeadAuditLogs(leadId: string): Promise<LeadAuditEntry[]> {
@@ -1121,18 +1320,37 @@ export async function initializeCoordinatorsDatabase() {
   }
 }
 
-// Get all coordinators
+let isRefreshingCoordinatorsInBackground = false;
+
+// Get all coordinators (returns cached copy immediately; refreshes stale cache in background)
 export async function getCoordinators(): Promise<Coordinator[]> {
   await initializeCoordinatorsDatabase();
 
-  // Check in-memory cache first
-  if (dbCache.coordinators && (Date.now() - dbCache.coordinators.timestamp < CACHE_TTL_MS)) {
+  if (dbCache.coordinators && dbCache.coordinators.data.length > 0) {
+    const age = Date.now() - dbCache.coordinators.timestamp;
+    if (age >= 120000 && checkCloudStatus() && !isRefreshingCoordinatorsInBackground) {
+      isRefreshingCoordinatorsInBackground = true;
+      runWithTimeout(getDocs(collection(db, 'coordinators')), 10000)
+        .then(snapshot => {
+          const coords: Coordinator[] = [];
+          snapshot.forEach(docSnap => {
+            const c = docSnap.data() as Coordinator;
+            if (c && !c.isDeleted) coords.push(c);
+          });
+          if (coords.length > 0) {
+            dbCache.coordinators = { data: coords, timestamp: Date.now() };
+            fs.writeFile(COORDINATORS_FILE, JSON.stringify(coords, null, 2), 'utf-8', () => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => { isRefreshingCoordinatorsInBackground = false; });
+    }
     return dbCache.coordinators.data.filter(c => !c.isDeleted);
   }
 
   if (checkCloudStatus()) {
     try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'coordinators')), 15000);
+      const snapshot = await runWithTimeout(getDocs(collection(db, 'coordinators')), 10000);
       const coords: Coordinator[] = [];
       snapshot.forEach(docSnap => {
         const c = docSnap.data() as Coordinator;
@@ -1141,10 +1359,7 @@ export async function getCoordinators(): Promise<Coordinator[]> {
         }
       });
 
-      // Update in-memory cache
       dbCache.coordinators = { data: coords, timestamp: Date.now() };
-
-      // Sync and warm the local cache file
       safeWriteJsonSync(COORDINATORS_FILE, coords);
 
       return coords;
@@ -1516,9 +1731,9 @@ async function initializeDatabase() {
           if (deltaUpdatedCount > 0) {
             console.log(`[Firestore Client] Startup sync merged ${deltaUpdatedCount} updated leads from cloud.`);
             localLeads = normalizeLeadsMediaUrls(localLeads);
-            safeWriteJsonSync(DATA_FILE, localLeads);
-            safeWriteJsonSync(DATA_FILE_SYNCED, localLeads);
             dbCache.leads = { data: localLeads, timestamp: Date.now() };
+            scheduleLeadsDiskPersistence(localLeads);
+            setSyncedLeadsSnapshot(localLeads);
           }
         }
       }
@@ -1999,8 +2214,13 @@ async function getLeadsInternal(forceBypassCache = false): Promise<Lead[]> {
     flushDirtyLeadsToFirestore().catch(() => {});
   }
 
-  // 1. Check in-memory cache first - if valid and not bypassing, return in < 1ms
-  if (!forceBypassCache && dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length >= 50 && (Date.now() - dbCache.leads.timestamp < CACHE_TTL_MS)) {
+  // 1. Check in-memory cache first - keep leads hot in RAM (background sync refreshes deltas)
+  if (!forceBypassCache && dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length >= 50) {
+    if (checkCloudStatus() && (Date.now() - lastFullLeadsSyncTime > 30 * 1000)) {
+      setTimeout(() => {
+        triggerBackgroundCloudSync().catch(() => {});
+      }, 0);
+    }
     return dbCache.leads.data;
   }
 
@@ -2008,6 +2228,9 @@ async function getLeadsInternal(forceBypassCache = false): Promise<Lead[]> {
   if (forceBypassCache && checkCloudStatus()) {
     try {
       await runCloudSyncInternal(true);
+      if (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0) {
+        return dbCache.leads.data;
+      }
       const synced = safeReadJsonSync<Lead[]>(DATA_FILE, []);
       if (synced.length > 0) {
         const normalized = normalizeLeadsMediaUrls(synced);
@@ -2082,7 +2305,7 @@ export async function flushDirtyLeadsToFirestore(): Promise<number> {
     localLeads.forEach(l => { if (l && l.id) localMap.set(l.id, l); });
 
     const idsToFlush = Array.from(dirtyLeadIds);
-    const CHUNK_SIZE = 25;
+    const CHUNK_SIZE = 50;
     for (let i = 0; i < idsToFlush.length; i += CHUNK_SIZE) {
       if (!checkCloudStatus()) break;
       const chunkIds = idsToFlush.slice(i, i + CHUNK_SIZE);
@@ -2099,11 +2322,8 @@ export async function flushDirtyLeadsToFirestore(): Promise<number> {
       }
       if (validIds.length > 0) {
         await runWithTimeout(batch.commit(), 15000);
-        validIds.forEach(id => {
-          dirtyLeadIds.delete(id);
-          flushedCount++;
-        });
-        persistDirtyLeadIds();
+        clearLeadsDirtyBulk(validIds);
+        flushedCount += validIds.length;
       }
     }
 
@@ -2177,7 +2397,7 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
   }
   if (localLeads.length === 0) return;
 
-  const lastSyncedLeads: Lead[] = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
+  const lastSyncedLeads: Lead[] = getSyncedLeadsCached();
 
   try {
     const nowTime = Date.now();
@@ -2256,17 +2476,17 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
         const mergeResult = syncAndMergeLeadsList(latestLocalLeads, cloudLeads, lastSyncedLeads);
         const finalLeads = mergeResult.mergedLeads;
 
-        safeWriteJsonSync(DATA_FILE, finalLeads);
         const normalized = normalizeLeadsMediaUrls(finalLeads);
         dbCache.leads = { data: normalized, timestamp: Date.now() };
+        scheduleLeadsDiskPersistence(normalized);
         incrementDatabaseVersion();
-        return { pending: mergeResult.pendingUpload, finalLeads };
+        return { pending: mergeResult.pendingUpload, finalLeads: normalized };
       });
 
       // Push pending uploads in chunks of 50 with rate-limiting
       if (pendingUpload.pending.length > 0) {
         console.log(`[Firestore Background] Uploading ${pendingUpload.pending.length} pending leads...`);
-        pendingUpload.pending.forEach(l => markLeadDirty(l.id));
+        markLeadsDirtyBulk(pendingUpload.pending.map(l => l.id));
         const CHUNK_SIZE = 50;
         for (let i = 0; i < pendingUpload.pending.length; i += CHUNK_SIZE) {
           const chunk = pendingUpload.pending.slice(i, i + CHUNK_SIZE);
@@ -2276,7 +2496,7 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
             batch.set(docRef, sanitizeLeadForFirestore(l), { merge: true });
           });
           await runWithTimeout(batch.commit(), 15000);
-          chunk.forEach(l => clearLeadDirty(l.id));
+          clearLeadsDirtyBulk(chunk.map(l => l.id));
           if (i + CHUNK_SIZE < pendingUpload.pending.length) {
             await new Promise(r => setTimeout(r, 200));
           }
@@ -2284,7 +2504,7 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
       }
 
       // Only mark DATA_FILE_SYNCED after pending uploads actually committed to Firestore
-      safeWriteJsonSync(DATA_FILE_SYNCED, pendingUpload.finalLeads);
+      setSyncedLeadsSnapshot(pendingUpload.finalLeads);
     } else {
       // Delta query found 0 new updates in cloud - database is already synchronized!
       console.log('[Firestore Background] Cloud leads are fully up to date.');
@@ -2331,7 +2551,7 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
     return inc;
   });
 
-  const syncedList = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
+  const syncedList = getSyncedLeadsCached();
   const syncedMap = new Map<string, string>();
   syncedList.forEach(l => {
     if (l && l.id) syncedMap.set(l.id, String(l.updatedAt || l.createdAt || ''));
@@ -2346,20 +2566,22 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
     const prevTs = prev ? String(prev.updatedAt || prev.createdAt || '') : undefined;
     if (prevTs !== curTs || syncedTs !== curTs) {
       changedLeads.push(l);
-      markLeadDirty(l.id);
     }
   });
+  if (changedLeads.length > 0) {
+    markLeadsDirtyBulk(changedLeads.map(l => l.id));
+  }
 
   // Update in-memory cache immediately so local changes are instantly reflected on reads
   dbCache.leads = { data: protectedLeads, timestamp: Date.now() };
   incrementDatabaseVersion();
 
-  // Atomically and synchronously persist to disk so zero stale-read window exists
-  safeWriteJsonSync(DATA_FILE, protectedLeads);
+  // Persist asynchronously to disk without stalling event loop
+  scheduleLeadsDiskPersistence(protectedLeads);
 
   if (db && changedLeads.length > 0 && changedLeads.length <= 150) {
     try {
-      const CHUNK_SIZE = 25;
+      const CHUNK_SIZE = 75;
       for (let i = 0; i < changedLeads.length; i += CHUNK_SIZE) {
         const chunk = changedLeads.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
@@ -2367,9 +2589,9 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
           batch.set(doc(db, 'leads', l.id), sanitizeLeadForFirestore(l), { merge: true });
         });
         await runWithTimeout(batch.commit(), 15000);
-        chunk.forEach(l => clearLeadDirty(l.id));
+        clearLeadsDirtyBulk(chunk.map(l => l.id));
       }
-      safeWriteJsonSync(DATA_FILE_SYNCED, protectedLeads);
+      setSyncedLeadsSnapshot(protectedLeads);
       markDatabaseUpdated('leads')
         .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
         .catch(() => {});
@@ -2396,13 +2618,13 @@ export interface UpdateLeadOptions {
   };
 }
 
-// Atomically update a single lead with fresh Firestore read-merge, 750 KB size guard, audit trail, atomic disk write, and verified Firestore commit
+// Atomically update a single lead with per-lead lock, 750 KB size guard, non-blocking disk & audit trail, and verified Firestore commit
 export async function updateSingleLead(
   id: string,
   updater: (current: Lead) => Lead | Promise<Lead>,
   options: UpdateLeadOptions = {}
 ): Promise<Lead | null> {
-  return dbMutex.run(async () => {
+  return runWithLeadLock(id, async () => {
     await initializeDatabase();
 
     let leads: Lead[] = [];
@@ -2410,35 +2632,41 @@ export async function updateSingleLead(
       leads = dbCache.leads.data;
     } else {
       leads = safeReadJsonSync<Lead[]>(DATA_FILE, []);
+      dbCache.leads = { data: leads, timestamp: Date.now() };
     }
 
     let idx = leads.findIndex(l => l.id === id);
 
-    // Pull latest remote version from Firestore before mutating so multi-container edits never clobber each other
+    // Pull latest remote version from Firestore only when not explicitly skipped (tight 1200ms timeout)
     let remoteLead: Lead | null = null;
-    if (db && !options.skipRemotePull) {
+    if (db && !options.skipRemotePull && !dirtyLeadIds.has(id)) {
       try {
         const docRef = doc(db, 'leads', id);
-        const snap = await runWithTimeout(getDoc(docRef), 4000);
+        const snap = await runWithTimeout(getDoc(docRef), 1200);
         if (snap.exists()) {
           remoteLead = normalizeSingleLeadMediaUrls(snap.data() as Lead) as Lead;
         }
       } catch (e: any) {
-        // Non-fatal: continue with local copy if remote read times out
-        console.warn(`[updateSingleLead] Remote pre-read skipped for ${id}:`, e?.message || e);
+        // Non-fatal: continue immediately with local cached copy if remote read is slow
       }
     }
 
+    // Re-read live array reference after await
+    const liveLeadsAfterRead = (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0)
+      ? dbCache.leads.data
+      : leads;
+    idx = liveLeadsAfterRead.findIndex(l => l.id === id);
+
     if (idx === -1) {
       if (remoteLead) {
-        leads.push(remoteLead);
-        idx = leads.length - 1;
+        liveLeadsAfterRead.push(remoteLead);
+        idx = liveLeadsAfterRead.length - 1;
       } else {
         return null;
       }
     }
 
-    let baseLead = leads[idx];
+    let baseLead = liveLeadsAfterRead[idx];
     if (remoteLead) {
       const localTime = new Date(baseLead.updatedAt || baseLead.createdAt || 0).getTime();
       const remoteTime = new Date(remoteLead.updatedAt || remoteLead.createdAt || 0).getTime();
@@ -2463,17 +2691,25 @@ export async function updateSingleLead(
 
     const normalizedPreBudget = normalizeSingleLeadMediaUrls(updatedLead) as Lead;
     const normalized = await enforceLeadDocSizeBudget(normalizedPreBudget);
-    leads[idx] = normalized;
 
-    // 1. Instantly update in-memory cache so subsequent reads see this change in < 1ms
-    dbCache.leads = { data: leads, timestamp: Date.now() };
+    // 1. Update live in-memory cache immediately so all concurrent reads see this change in < 1ms
+    const currentCacheLeads = (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0)
+      ? dbCache.leads.data
+      : liveLeadsAfterRead;
+    const liveIdx = currentCacheLeads.findIndex(l => l.id === id);
+    if (liveIdx !== -1) {
+      currentCacheLeads[liveIdx] = normalized;
+    } else {
+      currentCacheLeads.unshift(normalized);
+    }
+    dbCache.leads = { data: currentCacheLeads, timestamp: Date.now() };
     incrementDatabaseVersion(id);
 
-    // 2. Persist to disk atomically and enqueue dirty protection
-    safeWriteJsonSync(DATA_FILE, leads);
+    // 2. Schedule async debounced disk persistence + mark dirty (no 80MB blocking I/O!)
+    scheduleLeadsDiskPersistence(currentCacheLeads);
     markLeadDirty(id);
 
-    // 3. Commit directly to Firestore (with retry for interactive saves)
+    // 3. Commit directly to Firestore
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
       const maxAttempts = options.allowDeferredSync ? 1 : 2;
       let lastCloudErr: any = null;
@@ -2490,7 +2726,7 @@ export async function updateSingleLead(
         } catch (err: any) {
           lastCloudErr = err;
           if (attempt < maxAttempts) {
-            await new Promise(r => setTimeout(r, 450));
+            await new Promise(r => setTimeout(r, 350));
           }
         }
       }
@@ -2503,11 +2739,7 @@ export async function updateSingleLead(
           throw new Error(`Cloud save failed (${lastCloudErr?.message || 'connection busy'}). Your changes were not confirmed saved to cloud — please click Save again.`);
         }
       } else {
-        const syncedList = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
-        const sIdx = syncedList.findIndex(l => l.id === id);
-        if (sIdx !== -1) syncedList[sIdx] = normalized;
-        else syncedList.unshift(normalized);
-        safeWriteJsonSync(DATA_FILE_SYNCED, syncedList);
+        upsertSyncedLeadsSnapshot([normalized]);
 
         markDatabaseUpdated('leads')
           .then(ts => {
@@ -2515,22 +2747,22 @@ export async function updateSingleLead(
           })
           .catch(() => {});
 
-        if (dirtyLeadIds.size > 0) {
+        if (dirtyLeadIds.size > 0 && !isFlushingDirtyLeads) {
           flushDirtyLeadsToFirestore().catch(() => {});
         }
       }
     }
 
-    // 4. Write immutable cloud + local remark/edit audit entries
+    // 4. Write local immutable audit ledger synchronously (<1ms) & commit to Firestore in background
     const auditActor = options.auditMeta?.actor || normalized.assignedTo || 'System';
     const auditSource = options.auditMeta?.sourceView || 'crm';
-    await writeLeadAuditEntries(baseLead, normalized, auditActor, auditSource).catch(() => {});
+    writeLeadAuditEntries(baseLead, normalized, auditActor, auditSource).catch(() => {});
 
     return normalized;
   });
 }
 
-// Atomically update multiple matching leads inside dbMutex without clobbering untouched leads
+// Atomically update multiple matching leads inside dbMutex without clobbering untouched leads or stalling on disk I/O
 export async function updateMultipleLeads(
   matcher: string[] | ((lead: Lead) => boolean),
   mutator: (current: Lead) => Lead | null | undefined,
@@ -2566,10 +2798,11 @@ export async function updateMultipleLeads(
       leads[i] = normalized;
       modifiedLeads.push(normalized);
       modifiedPairs.push({ prev: prevSnapshot, next: normalized });
-      markLeadDirty(normalized.id);
     }
 
     if (modifiedLeads.length === 0) return [];
+
+    markLeadsDirtyBulk(modifiedLeads.map(l => l.id));
 
     dbCache.leads = { data: leads, timestamp: Date.now() };
     if (modifiedLeads.length <= 25) {
@@ -2577,30 +2810,33 @@ export async function updateMultipleLeads(
     } else {
       incrementDatabaseVersion();
     }
-    safeWriteJsonSync(DATA_FILE, leads);
+    scheduleLeadsDiskPersistence(leads);
 
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
       try {
-        const CHUNK_SIZE = 25;
+        const CHUNK_SIZE = 100;
+        const chunks: Lead[][] = [];
         for (let i = 0; i < modifiedLeads.length; i += CHUNK_SIZE) {
-          const chunk = modifiedLeads.slice(i, i + CHUNK_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach(l => {
-            batch.set(doc(db, 'leads', l.id), sanitizeLeadForFirestore(l), { merge: true });
-          });
-          await runWithTimeout(batch.commit(), 15000);
-          chunk.forEach(l => clearLeadDirty(l.id));
+          chunks.push(modifiedLeads.slice(i, i + CHUNK_SIZE));
         }
 
-        const syncedList = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
-        const syncedMap = new Map<string, number>();
-        syncedList.forEach((l, i) => { if (l && l.id) syncedMap.set(l.id, i); });
-        modifiedLeads.forEach(l => {
-          const si = syncedMap.get(l.id);
-          if (si !== undefined) syncedList[si] = l;
-          else syncedList.unshift(l);
-        });
-        safeWriteJsonSync(DATA_FILE_SYNCED, syncedList);
+        // Execute up to 3 Firestore batch commits concurrently for fast bulk assignment
+        const CONCURRENCY = 3;
+        for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+          const batchSlice = chunks.slice(i, i + CONCURRENCY);
+          await Promise.all(
+            batchSlice.map(async (chunk) => {
+              const batch = writeBatch(db);
+              chunk.forEach(l => {
+                batch.set(doc(db, 'leads', l.id), sanitizeLeadForFirestore(l), { merge: true });
+              });
+              await runWithTimeout(batch.commit(), 15000);
+              clearLeadsDirtyBulk(chunk.map(l => l.id));
+            })
+          );
+        }
+
+        upsertSyncedLeadsSnapshot(modifiedLeads);
 
         markDatabaseUpdated('leads')
           .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
@@ -2615,11 +2851,13 @@ export async function updateMultipleLeads(
     }
 
     if (options.auditMeta) {
+      const allAuditEntries: LeadAuditEntry[] = [];
       for (const pair of modifiedPairs) {
         const actor = options.auditMeta.actor || pair.next.assignedTo || 'System';
         const sourceView = options.auditMeta.sourceView || 'batch_update';
-        await writeLeadAuditEntries(pair.prev, pair.next, actor, sourceView).catch(() => {});
+        allAuditEntries.push(...buildLeadAuditEntries(pair.prev, pair.next, actor, sourceView));
       }
+      commitAuditEntriesInBackground(allAuditEntries);
     }
 
     return modifiedLeads;
@@ -2666,7 +2904,7 @@ export async function addLead(
 
     dbCache.leads = { data: leads, timestamp: Date.now() };
     incrementDatabaseVersion(normalized.id);
-    safeWriteJsonSync(DATA_FILE, leads);
+    scheduleLeadsDiskPersistence(leads);
 
     markLeadDirty(normalized.id);
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
@@ -2685,7 +2923,7 @@ export async function addLead(
         } catch (err: any) {
           lastErr = err;
           if (attempt < maxAttempts) {
-            await new Promise(r => setTimeout(r, 450));
+            await new Promise(r => setTimeout(r, 350));
           }
         }
       }
@@ -2698,19 +2936,16 @@ export async function addLead(
           throw new Error(`Cloud save failed (${lastErr?.message || 'connection busy'}). Please retry.`);
         }
       } else {
-        const syncedList = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
-        const sIdx = syncedList.findIndex(l => l.id === normalized.id);
-        if (sIdx !== -1) syncedList[sIdx] = normalized;
-        else syncedList.unshift(normalized);
-        safeWriteJsonSync(DATA_FILE_SYNCED, syncedList);
+        upsertSyncedLeadsSnapshot([normalized]);
 
-        const ts = await markDatabaseUpdated('leads');
-        if (ts) lastReadLeadsTimestamp = ts;
+        markDatabaseUpdated('leads')
+          .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
+          .catch(() => {});
         console.log(`[Firestore Client] Persisted new lead ${normalized.id} (${normalized.name}) directly to Firestore.`);
       }
     }
 
-    await writeLeadAuditEntries(
+    writeLeadAuditEntries(
       null,
       normalized,
       options.auditMeta?.actor || normalized.assignedTo || 'System',
@@ -2814,7 +3049,7 @@ export async function addOrMergeInboundLead(
 
     dbCache.leads = { data: leads, timestamp: Date.now() };
     incrementDatabaseVersion(finalLead.id);
-    safeWriteJsonSync(DATA_FILE, leads);
+    scheduleLeadsDiskPersistence(leads);
     markLeadDirty(finalLead.id);
 
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
@@ -2833,7 +3068,7 @@ export async function addOrMergeInboundLead(
         } catch (err: any) {
           lastErr = err;
           if (attempt < maxAttempts) {
-            await new Promise(r => setTimeout(r, 450));
+            await new Promise(r => setTimeout(r, 350));
           }
         }
       }
@@ -2845,11 +3080,7 @@ export async function addOrMergeInboundLead(
           throw new Error(`Cloud save failed (${lastErr?.message || 'connection busy'}). Please retry.`);
         }
       } else {
-        const syncedList = safeReadJsonSync<Lead[]>(DATA_FILE_SYNCED, []);
-        const sIdx = syncedList.findIndex(l => l.id === finalLead.id);
-        if (sIdx !== -1) syncedList[sIdx] = finalLead;
-        else syncedList.unshift(finalLead);
-        safeWriteJsonSync(DATA_FILE_SYNCED, syncedList);
+        upsertSyncedLeadsSnapshot([finalLead]);
 
         markDatabaseUpdated('leads')
           .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
@@ -2857,7 +3088,7 @@ export async function addOrMergeInboundLead(
       }
     }
 
-    await writeLeadAuditEntries(
+    writeLeadAuditEntries(
       prevForAudit,
       finalLead,
       options.auditMeta?.actor || finalLead.assignedTo || 'System',
