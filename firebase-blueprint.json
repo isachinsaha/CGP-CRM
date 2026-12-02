@@ -242,7 +242,7 @@
     },
     "/leads/{leadId}": {
       "schema": { "$ref": "#/entities/Lead" },
-      "description": "Candidate CRM records protected with soft-delete and 750 KB size guard."
+      "description": "Candidate CRM records protected with 750 KB size guard, soft-delete, and explicit permanent purge support."
     },
     "/leads/{leadId}/archives/{chunkId}": {
       "schema": { "$ref": "#/entities/LeadArchiveChunk" },

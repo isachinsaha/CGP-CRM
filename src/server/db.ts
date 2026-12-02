@@ -462,10 +462,18 @@ let lastCloudErrorTime = 0;
 let cloudBreakerCooldownMs = 30 * 1000; // default 30 seconds
 let quotaLimitExceeded = false;
 const DIRTY_LEADS_FILE = path.join(DATA_DIR, 'dirty_leads.json');
+const PURGED_LEADS_FILE = path.join(DATA_DIR, 'purged_leads.json');
 const dirtyLeadIds = new Set<string>(safeReadJsonSync<string[]>(DIRTY_LEADS_FILE, []));
+const purgedLeadIds = new Set<string>(safeReadJsonSync<string[]>(PURGED_LEADS_FILE, []));
 let isFlushingDirtyLeads = false;
 let dirtyLeadsDiskTimer: NodeJS.Timeout | null = null;
 let dirtyLeadsFlushNeeded = false;
+let purgedLeadsDiskTimer: NodeJS.Timeout | null = null;
+let purgedLeadsFlushNeeded = false;
+
+export function isLeadPurged(id: string): boolean {
+  return Boolean(id && purgedLeadIds.has(id));
+}
 
 function persistDirtyLeadIds() {
   dirtyLeadsFlushNeeded = true;
@@ -479,6 +487,23 @@ function persistDirtyLeadIds() {
     fs.writeFile(tmp, payload, 'utf-8', (err) => {
       if (!err) {
         fs.rename(tmp, DIRTY_LEADS_FILE, () => {});
+      }
+    });
+  }, 150);
+}
+
+function persistPurgedLeadIds() {
+  purgedLeadsFlushNeeded = true;
+  if (purgedLeadsDiskTimer) return;
+  purgedLeadsDiskTimer = setTimeout(() => {
+    purgedLeadsDiskTimer = null;
+    if (!purgedLeadsFlushNeeded) return;
+    purgedLeadsFlushNeeded = false;
+    const payload = JSON.stringify(Array.from(purgedLeadIds));
+    const tmp = `${PURGED_LEADS_FILE}.tmp.${Date.now()}`;
+    fs.writeFile(tmp, payload, 'utf-8', (err) => {
+      if (!err) {
+        fs.rename(tmp, PURGED_LEADS_FILE, () => {});
       }
     });
   }, 150);
@@ -512,11 +537,19 @@ export function flushPendingLeadsDiskSync(): void {
       dirtyLeadsFlushNeeded = false;
       safeWriteJsonSync(DIRTY_LEADS_FILE, Array.from(dirtyLeadIds));
     }
+    if (purgedLeadsDiskTimer) {
+      clearTimeout(purgedLeadsDiskTimer);
+      purgedLeadsDiskTimer = null;
+    }
+    if (purgedLeadsFlushNeeded) {
+      purgedLeadsFlushNeeded = false;
+      safeWriteJsonSync(PURGED_LEADS_FILE, Array.from(purgedLeadIds));
+    }
   } catch {}
 }
 
 export function markLeadDirty(id: string) {
-  if (!id) return;
+  if (!id || purgedLeadIds.has(id)) return;
   if (!dirtyLeadIds.has(id)) {
     dirtyLeadIds.add(id);
     persistDirtyLeadIds();
@@ -533,7 +566,7 @@ export function clearLeadDirty(id: string) {
 export function markLeadsDirtyBulk(ids: string[]) {
   let changed = false;
   for (const id of ids) {
-    if (id && !dirtyLeadIds.has(id)) {
+    if (id && !purgedLeadIds.has(id) && !dirtyLeadIds.has(id)) {
       dirtyLeadIds.add(id);
       changed = true;
     }
@@ -1695,7 +1728,10 @@ async function initializeDatabase() {
         if (!snapshot.empty) {
           const cloudLeads: Lead[] = [];
           snapshot.forEach(docSnap => {
-            cloudLeads.push(docSnap.data() as Lead);
+            const cloudLead = docSnap.data() as Lead;
+            if (cloudLead && cloudLead.id && !purgedLeadIds.has(cloudLead.id)) {
+              cloudLeads.push(cloudLead);
+            }
           });
           console.log(`[Firestore Client] Initialized local cache with ${cloudLeads.length} leads from Firestore.`);
           localLeads = normalizeLeadsMediaUrls(cloudLeads);
@@ -1714,6 +1750,7 @@ async function initializeDatabase() {
           let deltaUpdatedCount = 0;
           snapshot.forEach(docSnap => {
             const cloudLead = docSnap.data() as Lead;
+            if (!cloudLead?.id || purgedLeadIds.has(cloudLead.id)) return;
             const existing = localMap.get(cloudLead.id);
             if (!existing) {
               localLeads.push(cloudLead);
@@ -1986,6 +2023,7 @@ function syncAndMergeLeadsList(
   ]);
 
   for (const id of allIds) {
+    if (purgedLeadIds.has(id)) continue;
     const local = localMap.get(id);
     const cloud = cloudMap.get(id);
 
@@ -2152,6 +2190,7 @@ export function normalizeLeadsMediaUrls(leads: Lead[]): Lead[] {
 
 // Find lead by id (with optional fresh cloud pre-read bypassing container cache)
 export async function getLeadById(id: string, options?: { fresh?: boolean }): Promise<Lead | undefined> {
+  if (!id || purgedLeadIds.has(id)) return undefined;
   let localLead: Lead | undefined;
   if (dbCache.leads && dbCache.leads.data) {
     localLead = dbCache.leads.data.find(l => l.id === id);
@@ -2312,6 +2351,10 @@ export async function flushDirtyLeadsToFirestore(): Promise<number> {
       const batch = writeBatch(db);
       const validIds: string[] = [];
       for (const id of chunkIds) {
+        if (purgedLeadIds.has(id)) {
+          dirtyLeadIds.delete(id);
+          continue;
+        }
         const leadObj = localMap.get(id);
         if (leadObj) {
           batch.set(doc(db, 'leads', id), sanitizeLeadForFirestore(leadObj), { merge: true });
@@ -2409,7 +2452,10 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
       console.log('[Firestore Background] Performing full sync of leads...');
       const snapshot = await runWithTimeout(getDocs(collection(db, 'leads')), 25000);
       snapshot.forEach(docSnap => {
-        cloudLeads.push(docSnap.data() as Lead);
+        const cloudLead = docSnap.data() as Lead;
+        if (cloudLead && cloudLead.id && !purgedLeadIds.has(cloudLead.id)) {
+          cloudLeads.push(cloudLead);
+        }
       });
       cloudLeads.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       lastFullLeadsSyncTime = nowTime;
@@ -2446,17 +2492,20 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
       const snapshot = await runWithTimeout(getDocs(q), 15000);
       const deltaLeads: Lead[] = [];
       snapshot.forEach(docSnap => {
-        deltaLeads.push(docSnap.data() as Lead);
+        const cloudLead = docSnap.data() as Lead;
+        if (cloudLead && cloudLead.id && !purgedLeadIds.has(cloudLead.id)) {
+          deltaLeads.push(cloudLead);
+        }
       });
 
       const reconstructedMap = new Map<string, Lead>();
       lastSyncedLeads.forEach(l => {
-        if (l && l.id) reconstructedMap.set(l.id, l);
+        if (l && l.id && !purgedLeadIds.has(l.id)) reconstructedMap.set(l.id, l);
       });
       // Do NOT seed from localLeads — only merge confirmed cloud records (lastSyncedLeads + deltaLeads)
       // so any new/modified local lead is detected by syncAndMergeLeadsList and pushed via pendingUpload.
       deltaLeads.forEach(c => {
-        if (c && c.id) reconstructedMap.set(c.id, c);
+        if (c && c.id && !purgedLeadIds.has(c.id)) reconstructedMap.set(c.id, c);
       });
       cloudLeads = Array.from(reconstructedMap.values());
       if (cloudSyncTimestamp) {
@@ -2533,7 +2582,9 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
     if (l && l.id) prevMap.set(l.id, l);
   });
 
-  const normalizedIncoming = normalizeLeadsMediaUrls(leads);
+  const normalizedIncoming = normalizeLeadsMediaUrls(
+    leads.filter(l => l && l.id && !purgedLeadIds.has(l.id))
+  );
   const protectedLeads: Lead[] = normalizedIncoming.map(inc => {
     if (!inc || !inc.id) return inc;
     const prev = prevMap.get(inc.id);
@@ -2861,6 +2912,116 @@ export async function updateMultipleLeads(
     }
 
     return modifiedLeads;
+  });
+}
+
+export async function permanentlyDeleteLead(
+  id: string,
+  auditMeta: { actor?: string; sourceView?: string; reason?: string } = {}
+): Promise<{ deletedId: string; leadSnapshot: Partial<Lead> | null }> {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) {
+    throw new Error('Invalid lead ID.');
+  }
+
+  return runWithLeadLock(cleanId, async () => {
+    await initializeDatabase();
+
+    const currentLeads: Lead[] =
+      dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0
+        ? dbCache.leads.data
+        : safeReadJsonSync<Lead[]>(DATA_FILE, []);
+    const existingLead = currentLeads.find(l => l && l.id === cleanId) || null;
+
+    // 1. Delete Cloud Firestore subcollection archives + main lead document first
+    if (db) {
+      try {
+        const archivesSnap = await runWithTimeout(getDocs(collection(db, 'leads', cleanId, 'archives')), 10000);
+        if (!archivesSnap.empty) {
+          const archiveDocs = archivesSnap.docs;
+          for (let i = 0; i < archiveDocs.length; i += 200) {
+            const batch = writeBatch(db);
+            archiveDocs.slice(i, i + 200).forEach(d => batch.delete(d.ref));
+            await runWithTimeout(batch.commit(), 12000);
+          }
+        }
+        await runWithTimeout(deleteDoc(doc(db, 'leads', cleanId)), 12000);
+        cloudSyncEnabled = true;
+        cloudErrorCount = 0;
+        quotaLimitExceeded = false;
+      } catch (err: any) {
+        logFirestoreDiagnostic(err, OperationType.DELETE, `leads/${cleanId}`);
+        handleCloudError(`permanentlyDeleteLead(${cleanId})`, err);
+        throw new Error(`Cloud permanent delete failed (${err?.message || 'connection busy'}). Please retry.`);
+      }
+    }
+
+    // 2. Remove local archive chunk file if it exists
+    try {
+      const localArchPath = getLocalArchivePath(cleanId);
+      if (fs.existsSync(localArchPath)) {
+        fs.unlinkSync(localArchPath);
+      }
+    } catch {}
+
+    // 3. Synchronously purge from RAM caches, baseline synced snapshot, dirty queue & record tombstone
+    await dbMutex.run(async () => {
+      purgedLeadIds.add(cleanId);
+      persistPurgedLeadIds();
+
+      if (dirtyLeadIds.delete(cleanId)) {
+        persistDirtyLeadIds();
+      }
+
+      const liveLeads: Lead[] =
+        dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0
+          ? dbCache.leads.data
+          : safeReadJsonSync<Lead[]>(DATA_FILE, []);
+      const filteredLeads = liveLeads.filter(l => l && l.id !== cleanId);
+      dbCache.leads = { data: filteredLeads, timestamp: Date.now() };
+      incrementDatabaseVersion(cleanId);
+      scheduleLeadsDiskPersistence(filteredLeads);
+
+      const syncedList = getSyncedLeadsCached();
+      if (syncedList.some(l => l && l.id === cleanId)) {
+        syncedLeadsCache = syncedList.filter(l => l && l.id !== cleanId);
+        syncedLeadsIndexMap = rebuildSyncedIndexMap(syncedLeadsCache);
+        scheduleSyncedLeadsDiskPersistence();
+      }
+    });
+
+    // 4. Signal metadata timestamp and record compact audit entry in background
+    markDatabaseUpdated('leads')
+      .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
+      .catch(() => {});
+
+    const reasonText = String(auditMeta.reason || 'Deleted unneeded/bad WhatsApp enquiry').trim();
+    commitAuditEntriesInBackground([
+      sanitizeAuditEntryForFirestore({
+        id: `audit_${Date.now()}_permdel_${Math.random().toString(36).slice(2, 7)}`,
+        leadId: cleanId,
+        phone: existingLead?.phone || '',
+        candidateName: existingLead?.name || 'Deleted Enquiry',
+        field: 'permanentDelete',
+        previousValue: existingLead ? `${existingLead.serialNo || cleanId} (${existingLead.stage || 'new'})` : cleanId,
+        newValue: reasonText,
+        actor: auditMeta.actor || 'Administrator',
+        sourceView: auditMeta.sourceView || 'whatsapp_intake_delete',
+        timestamp: new Date().toISOString()
+      })
+    ]);
+
+    return {
+      deletedId: cleanId,
+      leadSnapshot: existingLead
+        ? {
+            id: existingLead.id,
+            name: existingLead.name,
+            phone: existingLead.phone,
+            serialNo: existingLead.serialNo
+          }
+        : null
+    };
   });
 }
 

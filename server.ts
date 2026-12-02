@@ -19,6 +19,7 @@ import {
   saveLeads, 
   updateSingleLead,
   updateMultipleLeads,
+  permanentlyDeleteLead,
   getStats, 
   getLeadById, 
   flushPendingLeadsDiskSync,
@@ -1332,11 +1333,13 @@ app.get('/api/leads/changes', async (req, res) => {
     ]);
 
     const changedSet = new Set(delta.changedIds);
+    const seenChangedIds = new Set<string>();
     const changedLeads: any[] = [];
     const removedIds: string[] = [];
 
     for (const l of rawLeads) {
       if (!changedSet.has(l.id)) continue;
+      seenChangedIds.add(l.id);
       if (l.isDeleted) {
         removedIds.push(l.id);
         continue;
@@ -1346,6 +1349,12 @@ app.get('/api/leads/changes', async (req, res) => {
         continue;
       }
       changedLeads.push(projectLeadForTab(l, activeTab, fullDetails));
+    }
+
+    for (const cid of changedSet) {
+      if (!seenChangedIds.has(cid)) {
+        removedIds.push(cid);
+      }
     }
 
     res.json({
@@ -5129,6 +5138,52 @@ app.delete('/api/leads/:id', async (req, res) => {
     res.json({ success: true, message: 'Candidate soft-deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// PERMANENTLY DELETE a lead (used from WhatsApp Intake & Transfer for junk/out-of-area/over-age enquiries)
+app.delete('/api/leads/:id/permanent', async (req, res) => {
+  try {
+    if (!(await checkIsAdmin(req))) {
+      return res.status(403).json({ error: 'Only Master Admin can permanently delete enquiries.' });
+    }
+
+    const cleanId = String(req.params.id || '').trim();
+    const existing = await getLeadById(cleanId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Enquiry not found or already deleted.' });
+    }
+
+    if (existing.stage === 'won') {
+      try {
+        await rollbackWonIncentivesForLead(
+          existing.id,
+          existing.name || cleanId,
+          'lead permanently deleted'
+        );
+      } catch (rbErr) {
+        console.error('Failed to rollback Won incentives on permanent delete:', rbErr);
+      }
+    }
+
+    const reason = String((req.body && req.body.reason) || req.query.reason || '').trim();
+    const rawAgent = String(req.headers['x-agent-id'] || '').trim();
+    const actor = rawAgent && rawAgent.toLowerCase() !== 'admin' ? rawAgent : 'Master Admin';
+
+    const result = await permanentlyDeleteLead(cleanId, {
+      actor,
+      sourceView: 'whatsapp_intake_delete',
+      reason
+    });
+
+    console.log(`[Permanent Delete] Completely removed enquiry ${existing.name || cleanId} (${existing.phone || cleanId}) from CRM & Firestore. Reason: ${reason || 'N/A'}`);
+    return res.json({
+      success: true,
+      deletedId: result.deletedId,
+      message: 'Enquiry permanently deleted from the CRM.'
+    });
+  } catch (err) {
+    return res.status(500).json({ error: (err as Error).message });
   }
 });
 

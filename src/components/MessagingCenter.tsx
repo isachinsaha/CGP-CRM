@@ -6,11 +6,11 @@ import {
   ExternalLink, Sparkles, Send, CheckCircle2, ChevronRight, 
   ArrowLeft, Clock, Briefcase, RefreshCw, Layers, CheckCheck,
   UserCheck, Plus, AlertCircle, Save, ArrowRightLeft, Shield,
-  GraduationCap, Globe, Wrench, FileText, Check, Tag, Ban
+  GraduationCap, Globe, Wrench, FileText, Check, Tag, Ban, Trash2
 } from 'lucide-react';
 import LeadWhatsAppChat from './LeadWhatsAppChat.tsx';
 import { getCountryFlagUrl, formatCandidateName, isCoordinatorMatch } from '../utils.ts';
-import { enqueueOutboxSave, isRetryableHttpStatus } from '../utils/syncOutbox.ts';
+import { enqueueOutboxSave, isRetryableHttpStatus, clearLeadDraft } from '../utils/syncOutbox.ts';
 
 interface MessagingCenterProps {
   leads: Lead[];
@@ -28,6 +28,7 @@ interface MessagingCenterProps {
   onUpdateTagsList?: (tags: string[]) => void;
   onRefreshData?: () => void;
   onLeadUpdated?: (updatedLead?: Lead) => void;
+  onLeadDeleted?: (leadId: string) => void;
   isRefreshing?: boolean;
 }
 
@@ -53,6 +54,7 @@ export default function MessagingCenter({
   onUpdateTagsList,
   onRefreshData,
   onLeadUpdated,
+  onLeadDeleted,
   isRefreshing = false
 }: MessagingCenterProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -71,6 +73,11 @@ export default function MessagingCenter({
   const [showSimulatorModal, setShowSimulatorModal] = useState(false);
   const [isSimulating, setIsSimulating] = useState(false);
   const [isRefreshingChat, setIsRefreshingChat] = useState(false);
+  const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState(false);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [isDeletingLead, setIsDeletingLead] = useState(false);
+  const [deleteErrorMsg, setDeleteErrorMsg] = useState<string | null>(null);
+  const [deleteToastMsg, setDeleteToastMsg] = useState<string | null>(null);
 
   // Meta & AiSensy Ingestion and Catch-up States
   const [isCatchingUp, setIsCatchingUp] = useState(false);
@@ -588,6 +595,9 @@ export default function MessagingCenter({
       });
       setSaveSuccessMsg(null);
       setTagAddedToast(null);
+      setShowDeleteConfirmModal(false);
+      setDeleteErrorMsg(null);
+      setDeleteReason('');
     } else {
       setLeadFormData(prev => ({
         name: dirty.has('name') ? prev.name : (currentChatLead.name || ''),
@@ -787,6 +797,62 @@ export default function MessagingCenter({
       setTimeout(() => setSaveErrorMsg(null), 6000);
     } finally {
       setIsSavingLead(false);
+    }
+  };
+
+  // Permanently delete unneeded/bad WhatsApp enquiry from CRM & Firestore
+  const handleConfirmPermanentDelete = async () => {
+    if (!currentChatLead || isDeletingLead) return;
+    const targetId = currentChatLead.id;
+    const targetName = currentChatLead.name || currentChatLead.phone || 'Enquiry';
+    setIsDeletingLead(true);
+    setDeleteErrorMsg(null);
+
+    try {
+      const res = await fetch(`/api/leads/${targetId}/permanent`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-role': userRole,
+          'x-agent-id': currentAgentId
+        },
+        body: JSON.stringify({
+          reason: deleteReason.trim() || 'Not eligible / Out of service area'
+        })
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to permanently delete enquiry from CRM.');
+      }
+
+      dirtyFieldsRef.current.clear();
+      clearLeadDraft(targetId);
+
+      const currentIdx = filteredChatLeads.findIndex(l => l.id === targetId);
+      const nextLead =
+        (currentIdx !== -1 && (filteredChatLeads[currentIdx + 1] || filteredChatLeads[currentIdx - 1])) ||
+        null;
+      setSelectedLeadId(nextLead ? nextLead.id : null);
+      if (!nextLead) {
+        setMobileView('list');
+      }
+
+      setShowDeleteConfirmModal(false);
+      setDeleteReason('');
+      setDeleteToastMsg(`Permanently deleted "${targetName}" from CRM.`);
+      setTimeout(() => setDeleteToastMsg(null), 4000);
+
+      if (onLeadDeleted) {
+        onLeadDeleted(targetId);
+      } else if (onRefreshData) {
+        onRefreshData();
+      }
+    } catch (err: any) {
+      console.error('Error permanently deleting enquiry:', err);
+      setDeleteErrorMsg(err?.message || 'Network error while permanently deleting enquiry.');
+    } finally {
+      setIsDeletingLead(false);
     }
   };
 
@@ -2023,6 +2089,26 @@ export default function MessagingCenter({
                           placeholder="Candidate WhatsApp query details & qualifications..."
                         />
                       </div>
+
+                      {/* Delete Unneeded / Bad Enquiry Button (Directly below Intake Remarks / Notes) */}
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteErrorMsg(null);
+                            setDeleteReason('');
+                            setShowDeleteConfirmModal(true);
+                          }}
+                          disabled={isDeletingLead || isSavingLead}
+                          className="w-full py-2 px-3 bg-rose-950/45 hover:bg-rose-900/75 border border-rose-500/40 hover:border-rose-500/75 text-rose-300 hover:text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                          <span>Delete Unneeded Enquiry</span>
+                        </button>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 text-center mt-1 leading-snug">
+                          Completely removes out-of-area (e.g. Bihar), 40+ age, or irrelevant chats from CRM.
+                        </p>
+                      </div>
                     </div>
 
                     {/* Bottom Action Footer */}
@@ -2426,6 +2512,133 @@ export default function MessagingCenter({
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Delete Toast Confirmation */}
+      {deleteToastMsg && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[140] bg-emerald-950/95 border border-emerald-500/60 text-emerald-100 px-4 py-2.5 rounded-2xl shadow-2xl flex items-center gap-2.5 text-xs font-bold">
+          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+          <span>{deleteToastMsg}</span>
+        </div>
+      )}
+
+      {/* Permanent Delete Enquiry Confirmation Modal */}
+      {showDeleteConfirmModal && currentChatLead && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4 text-left">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-xl bg-rose-500/15 border border-rose-500/40 flex items-center justify-center shrink-0">
+                  <Trash2 className="h-4.5 w-4.5 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white uppercase tracking-tight">
+                    Delete Enquiry Permanently
+                  </h3>
+                  <p className="text-[11px] text-rose-300 font-semibold mt-0.5">
+                    Completely removes record & chat from CRM
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !isDeletingLead && setShowDeleteConfirmModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                disabled={isDeletingLead}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-1">
+              <p className="text-xs font-black text-slate-100">
+                {formatCandidateName(currentChatLead.name) || 'Unnamed Enquiry'}
+              </p>
+              <p className="text-[11px] font-mono text-slate-400">
+                {currentChatLead.phone}
+                {currentChatLead.age ? ` • Age: ${currentChatLead.age}` : ''}
+                {currentChatLead.origin ? ` • ${currentChatLead.origin}` : ''}
+              </p>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-rose-950/40 border border-rose-800/60 text-[11px] text-rose-200 leading-relaxed flex items-start gap-2">
+              <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>
+                This enquiry will be <strong>permanently deleted</strong> from WhatsApp Chats, Pipeline, Spreadsheet, and Cloud Firestore to free up space (cannot be undone).
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-[10px] font-black uppercase text-slate-400 block">
+                Quick Reason (Optional)
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Out of Service Area (e.g. Bihar)',
+                  'Over Age Limit (40+)',
+                  'Not Eligible / Unqualified',
+                  'Spam / Not Needed'
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDeleteReason(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                      deleteReason === preset
+                        ? 'bg-rose-600 text-white border-rose-500'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-rose-500/50 hover:text-white'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="Or type custom reason..."
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-rose-500"
+              />
+            </div>
+
+            {deleteErrorMsg && (
+              <div className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-500/60 text-rose-200 text-xs font-bold flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
+                <span>{deleteErrorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirmModal(false)}
+                disabled={isDeletingLead}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmPermanentDelete}
+                disabled={isDeletingLead}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md cursor-pointer disabled:opacity-50"
+              >
+                {isDeletingLead ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Permanently Delete</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

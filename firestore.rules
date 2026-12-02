@@ -109,19 +109,20 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Leads collection (soft-delete via isDeleted; hard delete denied)
+    // Leads collection (supports soft-delete via isDeleted and explicit permanent purge to save space)
     match /leads/{id} {
       allow get: if isValidRequestContext() && isValidId(id);
       allow list: if isValidRequestContext();
       allow create, update: if isValidRequestContext() && isValidId(id) && isValidLead(incoming());
-      allow delete: if false;
+      allow delete: if isValidRequestContext() && isValidId(id);
 
-      // Immutable overflow archives for older chat messages and system timeline events
+      // Overflow archives for older chat messages and system timeline events
       match /archives/{chunkId} {
         allow get: if isValidRequestContext() && isValidId(id) && isValidId(chunkId);
         allow list: if isValidRequestContext() && isValidId(id);
         allow create: if isValidRequestContext() && isValidId(id) && isValidId(chunkId) && isValidLeadArchiveChunk(incoming(), id, chunkId);
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidRequestContext() && isValidId(id) && isValidId(chunkId);
       }
     }
 

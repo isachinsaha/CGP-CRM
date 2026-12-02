@@ -18,7 +18,8 @@ import {
   subscribeOutbox,
   flushOutbox,
   removeOutboxItem,
-  hasUnsavedWork
+  hasUnsavedWork,
+  clearLeadDraft
 } from './utils/syncOutbox.ts';
 
 // Import child components
@@ -920,6 +921,27 @@ export default function App() {
     });
   }, []);
 
+  // Handle immediate in-place removal when an enquiry is permanently deleted from WhatsApp Intake
+  const handlePermanentLeadDeleted = useCallback((deletedId: string) => {
+    if (!deletedId) return;
+    clearLeadDraft(deletedId);
+    setLeads(prev => prev.filter(l => l.id !== deletedId));
+    setTotalLeadsCount(prev => Math.max(0, prev - 1));
+    setSelectedLead(prev => {
+      if (prev && prev.id === deletedId) {
+        selectedLeadRef.current = null;
+        return null;
+      }
+      return prev;
+    });
+    fetch(`/api/stats?userRole=${encodeURIComponent(userRole)}&agentId=${encodeURIComponent(currentAgentId)}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(statJson => {
+        if (statJson && !statJson.error) setStats(statJson);
+      })
+      .catch(() => {});
+  }, [userRole, currentAgentId]);
+
   // Subscribe to durable Retry Outbox + auto-flush every 15s and on browser online event
   useEffect(() => {
     const syncItems = () => setOutboxItems(getOutboxItems());
@@ -1663,6 +1685,7 @@ export default function App() {
                   projects={projects}
                   onRefreshData={() => pullCrmData(false, false)}
                   onLeadUpdated={handleSingleLeadUpdated}
+                  onLeadDeleted={handlePermanentLeadDeleted}
                   isRefreshing={isRefreshing}
                 />
               </div>
