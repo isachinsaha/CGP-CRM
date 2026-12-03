@@ -470,6 +470,9 @@ let dirtyLeadsDiskTimer: NodeJS.Timeout | null = null;
 let dirtyLeadsFlushNeeded = false;
 let purgedLeadsDiskTimer: NodeJS.Timeout | null = null;
 let purgedLeadsFlushNeeded = false;
+let lastCloudPurgeSyncTime = 0;
+let lastKnownCloudPurgeAt = '';
+const CLOUD_PURGE_SYNC_COOLDOWN_MS = 15000;
 
 export function isLeadPurged(id: string): boolean {
   return Boolean(id && purgedLeadIds.has(id));
@@ -507,6 +510,139 @@ function persistPurgedLeadIds() {
       }
     });
   }, 150);
+}
+
+function applyPurgedLeadIdsLocally(ids: string[]): number {
+  if (!Array.isArray(ids) || ids.length === 0) return 0;
+  let addedPurge = false;
+  let clearedDirty = false;
+  for (const rawId of ids) {
+    const clean = String(rawId || '').trim();
+    if (!clean) continue;
+    if (!purgedLeadIds.has(clean)) {
+      purgedLeadIds.add(clean);
+      addedPurge = true;
+    }
+    if (dirtyLeadIds.delete(clean)) {
+      clearedDirty = true;
+    }
+  }
+  if (addedPurge) persistPurgedLeadIds();
+  if (clearedDirty) persistDirtyLeadIds();
+
+  let removedFromCache = 0;
+  if (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0) {
+    const removedIds: string[] = [];
+    const nextLeads = dbCache.leads.data.filter(l => {
+      if (l && l.id && purgedLeadIds.has(l.id)) {
+        removedIds.push(l.id);
+        return false;
+      }
+      return true;
+    });
+    if (removedIds.length > 0) {
+      removedFromCache = removedIds.length;
+      dbCache.leads = { data: nextLeads, timestamp: Date.now() };
+      if (removedIds.length <= 25) {
+        removedIds.forEach(rid => incrementDatabaseVersion(rid));
+      } else {
+        incrementDatabaseVersion();
+      }
+      scheduleLeadsDiskPersistence(nextLeads);
+    }
+  }
+
+  const synced = getSyncedLeadsCached();
+  if (synced.some(l => l && l.id && purgedLeadIds.has(l.id))) {
+    syncedLeadsCache = synced.filter(l => l && l.id && !purgedLeadIds.has(l.id));
+    syncedLeadsIndexMap = rebuildSyncedIndexMap(syncedLeadsCache);
+    scheduleSyncedLeadsDiskPersistence();
+  }
+
+  return removedFromCache;
+}
+
+async function syncPurgedLeadsFromCloud(force = false): Promise<void> {
+  if (!db) return;
+  if (!force && !checkCloudStatus()) return;
+  if (!force && Date.now() - lastCloudPurgeSyncTime < CLOUD_PURGE_SYNC_COOLDOWN_MS) return;
+
+  try {
+    const snap = await runWithTimeout(getDoc(doc(db, 'metadata', 'purged_leads')), 8000);
+    lastCloudPurgeSyncTime = Date.now();
+    if (!snap.exists()) {
+      // Seed cloud purged registry if local instance already has purged tombstones
+      if (purgedLeadIds.size > 0) {
+        const nowIso = new Date().toISOString();
+        await runWithTimeout(
+          setDoc(doc(db, 'metadata', 'purged_leads'), { ids: Array.from(purgedLeadIds), updatedAt: nowIso }, { merge: true }),
+          8000
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    const data = snap.data() as { ids?: string[]; updatedAt?: string } | undefined;
+    const cloudIds = Array.isArray(data?.ids) ? data!.ids.filter(Boolean).map(String) : [];
+    const cloudSet = new Set(cloudIds);
+    if (data?.updatedAt) {
+      lastKnownCloudPurgeAt = String(data.updatedAt);
+    }
+
+    const removed = applyPurgedLeadIdsLocally(cloudIds);
+    if (removed > 0) {
+      console.log(`[PurgedTombstones] Synced ${cloudIds.length} cloud tombstones and removed ${removed} deleted lead(s) from local cache.`);
+    }
+
+    // Push any local-only purged IDs up to cloud so all containers converge
+    const localMissingInCloud = Array.from(purgedLeadIds).filter(id => !cloudSet.has(id));
+    if (localMissingInCloud.length > 0) {
+      const mergedIds = Array.from(new Set([...cloudIds, ...localMissingInCloud]));
+      const nowIso = new Date().toISOString();
+      await runWithTimeout(
+        setDoc(doc(db, 'metadata', 'purged_leads'), { ids: mergedIds, updatedAt: nowIso }, { merge: true }),
+        8000
+      ).catch(() => {});
+      lastKnownCloudPurgeAt = nowIso;
+    }
+  } catch (err: any) {
+    console.warn('[PurgedTombstones] Cloud tombstone check deferred:', err?.message || err);
+  }
+}
+
+async function persistPurgedLeadToCloud(newlyPurgedId: string): Promise<void> {
+  if (!db) return;
+  try {
+    let cloudIds: string[] = [];
+    try {
+      const snap = await runWithTimeout(getDoc(doc(db, 'metadata', 'purged_leads')), 8000);
+      if (snap.exists()) {
+        const data = snap.data() as { ids?: string[] } | undefined;
+        if (Array.isArray(data?.ids)) {
+          cloudIds = data!.ids.filter(Boolean).map(String);
+        }
+      }
+    } catch {}
+
+    applyPurgedLeadIdsLocally(cloudIds);
+    purgedLeadIds.add(newlyPurgedId);
+    persistPurgedLeadIds();
+
+    const mergedIds = Array.from(new Set([...cloudIds, ...Array.from(purgedLeadIds)]));
+    const nowIso = new Date().toISOString();
+    await runWithTimeout(
+      setDoc(doc(db, 'metadata', 'purged_leads'), { ids: mergedIds, updatedAt: nowIso }, { merge: true }),
+      10000
+    );
+    lastKnownCloudPurgeAt = nowIso;
+    lastCloudPurgeSyncTime = Date.now();
+    await runWithTimeout(
+      setDoc(doc(db, 'metadata', 'sync'), { purgedLeadsAt: nowIso, leads: nowIso, lastUpdatedAt: nowIso }, { merge: true }),
+      8000
+    ).catch(() => {});
+  } catch (err: any) {
+    console.warn(`[PurgedTombstones] Failed persisting purged ID ${newlyPurgedId} to metadata/purged_leads:`, err?.message || err);
+  }
 }
 
 export function flushPendingLeadsDiskSync(): void {
@@ -1718,7 +1854,12 @@ async function initializeDatabase() {
     }
   ];
 
-  let localLeads = safeReadJsonSync<Lead[]>(DATA_FILE, []);
+  // Pull cloud permanent-purge tombstones BEFORE reading or merging local leads so old images never resurrect deleted enquiries
+  if (checkCloudStatus()) {
+    await syncPurgedLeadsFromCloud(true);
+  }
+
+  let localLeads = safeReadJsonSync<Lead[]>(DATA_FILE, []).filter(l => l && l.id && !purgedLeadIds.has(l.id));
   if (checkCloudStatus()) {
     try {
       if (localLeads.length < 50) {
@@ -2000,7 +2141,8 @@ export function mergeLeadProfiles(olderLead: Lead, newerLead: Lead): Lead {
 function syncAndMergeLeadsList(
   localLeads: Lead[], 
   cloudLeads: Lead[], 
-  lastSyncedLeads: Lead[]
+  lastSyncedLeads: Lead[],
+  isFullCloudSnapshot: boolean = false
 ): { mergedLeads: Lead[], pendingUpload: Lead[], pendingDeleteIds: string[] } {
   
   const localMap = new Map<string, Lead>();
@@ -2088,7 +2230,13 @@ function syncAndMergeLeadsList(
 
       mergedLeads.push(chosen);
     } else if (local && !cloud) {
-      // Exist locally but missing from Cloud. We NEVER delete it! We instead preserve it and upload to Cloud.
+      if (isFullCloudSnapshot && syncedMap.has(id) && !dirtyLeadIds.has(id)) {
+        // Existed in previous confirmed cloud sync, has zero pending local edits, and is absent from a full Firestore read -> deleted permanently elsewhere!
+        purgedLeadIds.add(id);
+        persistPurgedLeadIds();
+        continue;
+      }
+      // Exist locally (newly created or dirty) and missing from Cloud. Preserve and upload to Cloud.
       console.log(`[Sync Safeguard] Lead ${local.name || id} exists locally but is missing from Cloud. Preserving and uploading to Cloud.`);
       mergedLeads.push(local);
       pendingUpload.push(local);
@@ -2336,6 +2484,7 @@ export async function flushDirtyLeadsToFirestore(): Promise<number> {
   let flushedCount = 0;
 
   try {
+    await syncPurgedLeadsFromCloud(false);
     const localLeads: Lead[] =
       dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0
         ? dbCache.leads.data
@@ -2427,6 +2576,11 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
 
   await initializeDatabase();
 
+  // Always check cloud tombstones before flushing or merging so purged leads are never resurrected
+  if (forceFull || lastCloudPurgeSyncTime === 0) {
+    await syncPurgedLeadsFromCloud(true);
+  }
+
   // First flush any queued offline/dirty leads immediately so they are never lost or shadowed
   if (dirtyLeadIds.size > 0) {
     await flushDirtyLeadsToFirestore();
@@ -2436,11 +2590,11 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
   if (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0) {
     localLeads = dbCache.leads.data;
   } else {
-    localLeads = safeReadJsonSync<Lead[]>(DATA_FILE, []);
+    localLeads = safeReadJsonSync<Lead[]>(DATA_FILE, []).filter(l => l && l.id && !purgedLeadIds.has(l.id));
   }
   if (localLeads.length === 0) return;
 
-  const lastSyncedLeads: Lead[] = getSyncedLeadsCached();
+  const lastSyncedLeads: Lead[] = getSyncedLeadsCached().filter(l => l && l.id && !purgedLeadIds.has(l.id));
 
   try {
     const nowTime = Date.now();
@@ -2463,15 +2617,25 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
       // 🛡️ Firestore Quota Shield: Check single metadata/sync document (1 document read)
       const syncDocRef = doc(db, 'metadata', 'sync');
       const syncSnap = await runWithTimeout(getDoc(syncDocRef), 8000).catch(() => null);
-      const cloudSyncTimestamp = syncSnap && syncSnap.exists() ? (syncSnap.data()?.leads || syncSnap.data()?.lastUpdatedAt || '') : '';
+      const syncData = syncSnap && syncSnap.exists() ? syncSnap.data() : null;
+      const cloudSyncTimestamp = syncData ? (syncData?.leads || syncData?.lastUpdatedAt || '') : '';
+      const cloudPurgedAt = syncData?.purgedLeadsAt ? String(syncData.purgedLeadsAt) : '';
+
+      if (cloudPurgedAt && cloudPurgedAt !== lastKnownCloudPurgeAt) {
+        await syncPurgedLeadsFromCloud(true);
+        lastKnownCloudPurgeAt = cloudPurgedAt;
+        if (dbCache.leads && Array.isArray(dbCache.leads.data)) {
+          localLeads = dbCache.leads.data;
+        }
+      }
 
       // Check if localLeads has any unsynced additions or updates before considering early return
       const syncedUpdatedMap = new Map<string, string>();
       lastSyncedLeads.forEach(l => {
-        if (l && l.id) syncedUpdatedMap.set(l.id, String(l.updatedAt || l.createdAt || ''));
+        if (l && l.id && !purgedLeadIds.has(l.id)) syncedUpdatedMap.set(l.id, String(l.updatedAt || l.createdAt || ''));
       });
       const hasUnsyncedLocalChanges = dirtyLeadIds.size > 0 || localLeads.some(l => {
-        if (!l || !l.id) return false;
+        if (!l || !l.id || purgedLeadIds.has(l.id)) return false;
         const prevTs = syncedUpdatedMap.get(l.id);
         const curTs = String(l.updatedAt || l.createdAt || '');
         return prevTs === undefined || prevTs !== curTs;
@@ -2522,7 +2686,7 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
             ? dbCache.leads.data
             : safeReadJsonSync<Lead[]>(DATA_FILE, []);
 
-        const mergeResult = syncAndMergeLeadsList(latestLocalLeads, cloudLeads, lastSyncedLeads);
+        const mergeResult = syncAndMergeLeadsList(latestLocalLeads, cloudLeads, lastSyncedLeads, doFullSync);
         const finalLeads = mergeResult.mergedLeads;
 
         const normalized = normalizeLeadsMediaUrls(finalLeads);
@@ -2956,7 +3120,10 @@ export async function permanentlyDeleteLead(
       }
     }
 
-    // 2. Remove local archive chunk file if it exists
+    // 2. Persist tombstone to Cloud Firestore metadata/purged_leads BEFORE updating local caches so no instance can resurrect it
+    await persistPurgedLeadToCloud(cleanId);
+
+    // 3. Remove local archive chunk file if it exists
     try {
       const localArchPath = getLocalArchivePath(cleanId);
       if (fs.existsSync(localArchPath)) {
@@ -2964,7 +3131,7 @@ export async function permanentlyDeleteLead(
       }
     } catch {}
 
-    // 3. Synchronously purge from RAM caches, baseline synced snapshot, dirty queue & record tombstone
+    // 4. Synchronously purge from RAM caches, baseline synced snapshot, dirty queue & record tombstone
     await dbMutex.run(async () => {
       purgedLeadIds.add(cleanId);
       persistPurgedLeadIds();
@@ -2990,7 +3157,7 @@ export async function permanentlyDeleteLead(
       }
     });
 
-    // 4. Signal metadata timestamp and record compact audit entry in background
+    // 5. Signal metadata timestamp and record compact audit entry in background
     markDatabaseUpdated('leads')
       .then(ts => { if (ts) lastReadLeadsTimestamp = ts; })
       .catch(() => {});

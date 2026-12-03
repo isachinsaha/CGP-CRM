@@ -20,6 +20,7 @@ import {
   updateSingleLead,
   updateMultipleLeads,
   permanentlyDeleteLead,
+  isLeadPurged,
   getStats, 
   getLeadById, 
   flushPendingLeadsDiskSync,
@@ -568,12 +569,12 @@ function generateUniqueLeadId(leads: Lead[], cleanNameId: string): string {
   const dateStr = `${day}-${month}-${year}`;
   const baseId = `${cleanNameId}_${dateStr}`;
   
-  if (!leads.some(l => l.id === baseId)) {
+  if (!leads.some(l => l.id === baseId) && !isLeadPurged(baseId)) {
     return baseId;
   }
   
   let counter = 1;
-  while (leads.some(l => l.id === `${baseId}_${counter}`)) {
+  while (leads.some(l => l.id === `${baseId}_${counter}`) || isLeadPurged(`${baseId}_${counter}`)) {
     counter++;
   }
   return `${baseId}_${counter}`;
