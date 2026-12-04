@@ -300,6 +300,95 @@ export interface AppNotification {
   createdAt: string;
 }
 
+export interface IncentiveSlab {
+  id: string;
+  label: string;        // e.g., "2 Lac Slab", "3 Lac Slab"
+  minAmount: number;    // Milestone threshold in INR (e.g., 200000, 300000)
+  percent: number;      // Incentive percentage when reached (e.g., 1, 3)
+}
+
+export interface CoordinatorTargetConfig {
+  username: string;
+  monthlyTargetAmount: number;
+  slabs?: IncentiveSlab[];
+}
+
+export interface RevenueTargetSettings {
+  defaultMonthlyTargetAmount: number; // Default 300000 (3 Lac INR)
+  slabs: IncentiveSlab[];             // Ordered milestone slabs
+  payoutMode: 'percent_of_achieved' | 'percent_of_milestone';
+  coordinatorConfigs?: Record<string, CoordinatorTargetConfig>;
+  excludedCoordinators?: string[];
+  eligibleEnrollmentFromDate?: string; // YYYY-MM-DD cutoff (default '2026-12-01')
+  eligibleCandidateExceptions?: string[]; // Candidate enroll numbers / IDs explicitly included
+  disableLegacyPerCandidateCredits: boolean; // Stops Won/OV/IA per-candidate credits from 2026-12-04 onward while keeping existing wallet balances intact
+  updatedAt: string;
+}
+
+export interface OpsPaymentEntry {
+  id: string;
+  candidateId: string;
+  enrollNo: string;
+  candidateName: string;
+  phone: string;
+  designationCountry: string;
+  jobRole: string;
+  enrollmentDate: string;
+  totalSellingFee: number;
+  coordinatorRaw: string;
+  coordinatorUsername: string; // normalized CRM username or '' if unassigned
+  fhe?: string;
+  stageName: string;
+  amount: number;
+  paidDate: string;      // YYYY-MM-DD (actual paid date)
+  monthKey: string;      // YYYY-MM derived from paidDate (or targetMonth for pending)
+  targetMonth: string;   // Scheduled month YYYY-MM
+  paymentMode?: string;
+  receivedAccount?: string;
+  receiptNumber?: string;
+  status: 'Paid' | 'Pending';
+}
+
+export interface CoordinatorRevenueProgress {
+  username: string;
+  displayName: string;
+  role: string;
+  monthlyTargetAmount: number;
+  slabs: IncentiveSlab[];
+  achievedAmount: number;
+  pendingToTargetAmount: number;
+  scheduledPendingAmount: number;
+  progressPercent: number;
+  activeSlab: IncentiveSlab | null;
+  nextSlab: (IncentiveSlab & { amountRemaining: number }) | null;
+  earnedIncentiveAmount: number;
+  isSettledForMonth: boolean;
+  settledAmount: number;
+  settledAt?: string | null;
+  paidEntries: OpsPaymentEntry[];
+  pendingPipelineEntries: OpsPaymentEntry[];
+}
+
+export interface RevenueTargetSummary {
+  monthKey: string;
+  monthLabel: string;
+  availableMonths: string[];
+  lastOpsSyncedAt: string;
+  opsSyncStatus: 'live' | 'cached' | 'offline_fallback';
+  opsCandidateCount: number;
+  settings: RevenueTargetSettings;
+  coordinators: CoordinatorRevenueProgress[];
+  unassignedPaidEntries: OpsPaymentEntry[];
+  unassignedPendingEntries: OpsPaymentEntry[];
+  totals: {
+    achievedAmount: number;
+    targetAmount: number;
+    pendingToTargetAmount: number;
+    earnedIncentiveAmount: number;
+    scheduledPendingAmount: number;
+  };
+}
+
 export interface MonthlyTargetSettings {
   targetWonCount: number;
   tier1Rate: number; // Rate per candidate if target met or exceeded (default 300)
@@ -338,6 +427,7 @@ export interface MonthlyTargetProgress {
     project?: string;
   }>;
 }
+
 
 
 

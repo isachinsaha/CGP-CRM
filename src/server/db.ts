@@ -20,8 +20,9 @@ import {
   writeBatch,
   setLogLevel
 } from 'firebase/firestore';
-import type { Lead, Message, LeadStage, StatSummary, Coordinator, Job, ImportantUpdate, Wallet, WalletTransaction, IncentiveRule, WhatsAppTemplate, WhatsAppAutoReplySettings, MediaItem, AppNotification, MonthlyTargetSettings, MonthlyTargetProgress, LeadAuditEntry, CloudBackupSnapshotMeta } from '../types.ts';
+import type { Lead, Message, LeadStage, StatSummary, Coordinator, Job, ImportantUpdate, Wallet, WalletTransaction, IncentiveRule, WhatsAppTemplate, WhatsAppAutoReplySettings, MediaItem, AppNotification, MonthlyTargetSettings, MonthlyTargetProgress, LeadAuditEntry, CloudBackupSnapshotMeta, IncentiveSlab, RevenueTargetSettings, RevenueTargetSummary, CoordinatorRevenueProgress, OpsPaymentEntry } from '../types.ts';
 import { getEffectiveIntake } from '../utils.ts';
+import { getOpsPaymentEntries, startOpsPaymentsRealtimeListener } from './opsSync.ts';
 
 // Configure Firebase SDK to only log errors, suppressing gRPC connection warnings
 setLogLevel('error');
@@ -39,6 +40,7 @@ const METADATA_FILE = path.join(DATA_DIR, 'metadata.json');
 const WALLETS_FILE = path.join(DATA_DIR, 'wallets.json');
 const INCENTIVE_RULES_FILE = path.join(DATA_DIR, 'incentive_rules.json');
 const MONTHLY_TARGET_FILE = path.join(DATA_DIR, 'monthly_target_settings.json');
+const REVENUE_TARGET_FILE = path.join(DATA_DIR, 'revenue_incentive_settings.json');
 const TEMPLATES_FILE = path.join(DATA_DIR, 'whatsapp_templates.json');
 const AUTOREPLY_FILE = path.join(DATA_DIR, 'whatsapp_autoreply.json');
 const MEDIA_FILE = path.join(DATA_DIR, 'media_library.json');
@@ -852,8 +854,8 @@ function initFirestore() {
       };
       const app = initializeApp(firebaseConfig);
       firebaseApp = app;
-      db = initializeFirestore(app, { experimentalForceLongPolling: true }, config.firestoreDatabaseId || '(default)');
       currentDbId = config.firestoreDatabaseId || '(default)';
+      db = getFirestore(app, currentDbId);
       console.log(`[Firestore Client] Initialized Firestore client for project "${config.projectId}" (Database ID: "${currentDbId}")`);
     } else {
       console.warn('[Firestore Client] firebase-applet-config.json not found. Operating in local JSON file mode.');
@@ -998,6 +1000,7 @@ const dbCache = {
   media: null as CacheEntry<MediaItem[]> | null,
   notifications: null as CacheEntry<AppNotification[]> | null,
   monthly_target: null as CacheEntry<MonthlyTargetSettings> | null,
+  revenue_target: null as CacheEntry<RevenueTargetSettings> | null,
 };
 
 // Immediate cache warmup from local storage so zero API requests ever stall
@@ -1035,6 +1038,10 @@ try {
   const initialRules = safeReadJsonSync<IncentiveRule[]>(INCENTIVE_RULES_FILE, []);
   if (initialRules.length > 0) {
     dbCache.incentive_rules = { data: initialRules, timestamp: Date.now() };
+  }
+  const initialRevenueTarget = safeReadJsonSync<RevenueTargetSettings | null>(REVENUE_TARGET_FILE, null);
+  if (initialRevenueTarget && Array.isArray(initialRevenueTarget.slabs)) {
+    dbCache.revenue_target = { data: initialRevenueTarget, timestamp: Date.now() };
   }
 } catch (e) {}
 
@@ -1900,7 +1907,7 @@ async function initializeDatabase() {
             } else {
               const cloudTime = new Date(cloudLead.updatedAt || 0).getTime();
               const localTime = new Date(existing.updatedAt || 0).getTime();
-              if (cloudTime >= localTime) {
+              if (cloudTime > localTime) {
                 Object.assign(existing, cloudLead);
                 deltaUpdatedCount++;
               }
@@ -3805,14 +3812,15 @@ export async function initializeJobsDatabase() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  if (!fs.existsSync(JOBS_FILE)) {
+  const hadLocalJobsFile = fs.existsSync(JOBS_FILE);
+  if (!hadLocalJobsFile) {
     fs.writeFileSync(JOBS_FILE, JSON.stringify(defaultJobs, null, 2), 'utf-8');
   }
 
-  if (checkCloudStatus()) {
+  if (!hadLocalJobsFile && checkCloudStatus()) {
     try {
       const statusRef = doc(db, 'metadata', 'jobs_status');
-      const statusSnap = await runWithTimeout(getDoc(statusRef), 15000);
+      const statusSnap = await runWithTimeout(getDoc(statusRef), 20000);
       if (!statusSnap.exists()) {
         console.log('[Firestore Client] Seeding default jobs to cloud...');
         const batch = writeBatch(db);
@@ -3821,7 +3829,7 @@ export async function initializeJobsDatabase() {
           batch.set(docRef, cleanForFirestore(j));
         });
         batch.set(statusRef, { seeded: true, updatedAt: new Date().toISOString() });
-        await runWithTimeout(batch.commit(), 15000);
+        await runWithTimeout(batch.commit(), 20000);
         console.log('[Firestore Client] Seeded jobs successfully.');
       }
     } catch (err: any) {
@@ -3912,6 +3920,8 @@ async function saveJobsBackupSnapshot(jobs: Job[], reason: string): Promise<void
   }
 }
 
+let jobsFetchInFlight: Promise<Job[]> | null = null;
+
 // Get all jobs (merges Firestore + local backup safely; excludes soft-deleted unless includeDeleted=true)
 export async function getJobs(includeDeleted = false): Promise<Job[]> {
   await initializeJobsDatabase();
@@ -3926,68 +3936,82 @@ export async function getJobs(includeDeleted = false): Promise<Job[]> {
     return filterVisible(dbCache.jobs.data);
   }
 
-  const localRaw = safeReadJsonSync<Job[]>(JOBS_FILE, []);
-  const localNormalized = localRaw.map(normalizeJobRecord);
-
-  if (checkCloudStatus()) {
-    try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'jobs')), 10000);
-      const cloudMap = new Map<string, Job>();
-      snapshot.forEach(docSnap => {
-        const data = docSnap.data();
-        if (data) {
-          cloudMap.set(docSnap.id, normalizeJobRecord({ ...data, id: docSnap.id }));
-        }
-      });
-
-      // Merge any missing or newer local records back into cloud so no edit/upload is ever lost
-      const unsyncedToPush: Job[] = [];
-      for (const localJob of localNormalized) {
-        const cloudJob = cloudMap.get(localJob.id);
-        if (!cloudJob) {
-          if (localJob.id !== 'job_1794985990412_q7c14') {
-            cloudMap.set(localJob.id, localJob);
-            unsyncedToPush.push(localJob);
-          }
-        } else {
-          const localTime = new Date(localJob.updatedAt || localJob.createdAt || 0).getTime();
-          const cloudTime = new Date(cloudJob.updatedAt || cloudJob.createdAt || 0).getTime();
-          if (localTime > cloudTime) {
-            cloudMap.set(localJob.id, localJob);
-            unsyncedToPush.push(localJob);
-          }
-        }
-      }
-
-      if (unsyncedToPush.length > 0) {
-        console.log(`[JobsSync] Healing ${unsyncedToPush.length} local job(s) back to Firestore...`);
-        const healBatch = writeBatch(db);
-        unsyncedToPush.forEach(j => healBatch.set(doc(db, 'jobs', j.id), cleanForFirestore(j)));
-        runWithTimeout(healBatch.commit(), 10000).catch(e =>
-          console.warn('[JobsSync] Heal batch warning:', e?.message || e)
-        );
-      }
-
-      const sortedJobs = Array.from(cloudMap.values()).sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
-
-      dbCache.jobs = { data: sortedJobs, timestamp: Date.now() };
-      safeWriteJsonSync(JOBS_FILE, sortedJobs);
-
-      return filterVisible(sortedJobs);
-    } catch (err: any) {
-      console.error('[Firestore Client] Failed to fetch jobs from cloud, falling back to local files:', err);
-      handleCloudError(err);
-    }
+  if (jobsFetchInFlight) {
+    const shared = await jobsFetchInFlight;
+    return filterVisible(shared);
   }
 
-  const sortedSanitized = localNormalized.sort(
-    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-  );
+  jobsFetchInFlight = (async (): Promise<Job[]> => {
+    const localRaw = safeReadJsonSync<Job[]>(JOBS_FILE, []);
+    const localNormalized = localRaw.map(normalizeJobRecord);
 
-  dbCache.jobs = { data: sortedSanitized, timestamp: Date.now() };
-  return filterVisible(sortedSanitized);
+    if (checkCloudStatus()) {
+      try {
+        const snapshot = await runWithTimeout(getDocs(collection(db, 'jobs')), 25000);
+        const cloudMap = new Map<string, Job>();
+        snapshot.forEach(docSnap => {
+          const data = docSnap.data();
+          if (data) {
+            cloudMap.set(docSnap.id, normalizeJobRecord({ ...data, id: docSnap.id }));
+          }
+        });
+
+        // Merge any missing or newer local records back into cloud so no edit/upload is ever lost
+        const unsyncedToPush: Job[] = [];
+        for (const localJob of localNormalized) {
+          const cloudJob = cloudMap.get(localJob.id);
+          if (!cloudJob) {
+            if (localJob.id !== 'job_1794985990412_q7c14') {
+              cloudMap.set(localJob.id, localJob);
+              unsyncedToPush.push(localJob);
+            }
+          } else {
+            const localTime = new Date(localJob.updatedAt || localJob.createdAt || 0).getTime();
+            const cloudTime = new Date(cloudJob.updatedAt || cloudJob.createdAt || 0).getTime();
+            if (localTime > cloudTime) {
+              cloudMap.set(localJob.id, localJob);
+              unsyncedToPush.push(localJob);
+            }
+          }
+        }
+
+        if (unsyncedToPush.length > 0) {
+          console.log(`[JobsSync] Healing ${unsyncedToPush.length} local job(s) back to Firestore...`);
+          const healBatch = writeBatch(db);
+          unsyncedToPush.forEach(j => healBatch.set(doc(db, 'jobs', j.id), cleanForFirestore(j)));
+          runWithTimeout(healBatch.commit(), 15000).catch(e =>
+            console.warn('[JobsSync] Heal batch warning:', e?.message || e)
+          );
+        }
+
+        const sortedJobs = Array.from(cloudMap.values()).sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        );
+
+        dbCache.jobs = { data: sortedJobs, timestamp: Date.now() };
+        safeWriteJsonSync(JOBS_FILE, sortedJobs);
+
+        return sortedJobs;
+      } catch (err: any) {
+        console.warn('[Firestore Client] Jobs cloud fetch deferred to local cache:', err?.message || err);
+        handleCloudError('Fetch jobs', err);
+      }
+    }
+
+    const sortedSanitized = localNormalized.sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+
+    dbCache.jobs = { data: sortedSanitized, timestamp: Date.now() };
+    return sortedSanitized;
+  })();
+
+  try {
+    const allJobs = await jobsFetchInFlight;
+    return filterVisible(allJobs);
+  } finally {
+    jobsFetchInFlight = null;
+  }
 }
 
 // Atomic single-job create/update (never wipes or deletes unrelated jobs!)
@@ -4110,14 +4134,15 @@ export async function initializeUpdatesDatabase() {
   ];
 
   // ALWAYS write to local file first so we have a local copy and stay fully functional!
-  if (!fs.existsSync(UPDATES_FILE)) {
+  const hadLocalUpdatesFile = fs.existsSync(UPDATES_FILE);
+  if (!hadLocalUpdatesFile) {
     safeWriteJsonSync(UPDATES_FILE, defaultUpdates);
   }
 
-  if (checkCloudStatus()) {
+  if (!hadLocalUpdatesFile && checkCloudStatus()) {
     try {
       const statusRef = doc(db, 'metadata', 'updates_status');
-      const statusSnap = await runWithTimeout(getDoc(statusRef), 15000);
+      const statusSnap = await runWithTimeout(getDoc(statusRef), 20000);
       if (!statusSnap.exists()) {
         console.log('[Firestore Client] Seeding default updates to cloud...');
         const batch = writeBatch(db);
@@ -4126,7 +4151,7 @@ export async function initializeUpdatesDatabase() {
           batch.set(docRef, cleanForFirestore(upd));
         });
         batch.set(statusRef, { seeded: true, updatedAt: new Date().toISOString() });
-        await runWithTimeout(batch.commit(), 15000);
+        await runWithTimeout(batch.commit(), 20000);
         console.log('[Firestore Client] Seeded updates successfully.');
       }
     } catch (err: any) {
@@ -4134,6 +4159,8 @@ export async function initializeUpdatesDatabase() {
     }
   }
 }
+
+let updatesFetchInFlight: Promise<ImportantUpdate[]> | null = null;
 
 // Get all updates
 export async function getUpdates(): Promise<ImportantUpdate[]> {
@@ -4144,41 +4171,53 @@ export async function getUpdates(): Promise<ImportantUpdate[]> {
     return dbCache.updates.data;
   }
 
-  if (checkCloudStatus()) {
-    try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'updates')), 15000);
-      const updates: ImportantUpdate[] = [];
-      snapshot.forEach(docSnap => {
-        const data = docSnap.data();
-        if (data) {
-          updates.push({
-            id: docSnap.id,
-            text: data.text || '',
-            createdAt: data.createdAt || new Date().toISOString()
-          } as ImportantUpdate);
-        }
-      });
-      const sortedUpdates = updates.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-
-      // Update in-memory cache
-      dbCache.updates = { data: sortedUpdates, timestamp: Date.now() };
-
-      // Sync the local file cache with current cloud state so cold-starts are fully populated!
-      safeWriteJsonSync(UPDATES_FILE, sortedUpdates);
-
-      return sortedUpdates;
-    } catch (err: any) {
-      console.error('[Firestore Client] Failed to fetch updates from cloud, falling back to local files:', err);
-      handleCloudError(err);
-    }
+  if (updatesFetchInFlight) {
+    return updatesFetchInFlight;
   }
-  const updates = safeReadJsonSync<ImportantUpdate[]>(UPDATES_FILE, []);
-  const sortedSanitized = updates.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
-  // Cache the fallback local values too
-  dbCache.updates = { data: sortedSanitized, timestamp: Date.now() };
+  updatesFetchInFlight = (async (): Promise<ImportantUpdate[]> => {
+    if (checkCloudStatus()) {
+      try {
+        const snapshot = await runWithTimeout(getDocs(collection(db, 'updates')), 25000);
+        const updates: ImportantUpdate[] = [];
+        snapshot.forEach(docSnap => {
+          const data = docSnap.data();
+          if (data) {
+            updates.push({
+              id: docSnap.id,
+              text: data.text || '',
+              createdAt: data.createdAt || new Date().toISOString()
+            } as ImportantUpdate);
+          }
+        });
+        const sortedUpdates = updates.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
-  return sortedSanitized;
+        // Update in-memory cache
+        dbCache.updates = { data: sortedUpdates, timestamp: Date.now() };
+
+        // Sync the local file cache with current cloud state so cold-starts are fully populated!
+        safeWriteJsonSync(UPDATES_FILE, sortedUpdates);
+
+        return sortedUpdates;
+      } catch (err: any) {
+        console.warn('[Firestore Client] Updates cloud fetch deferred to local cache:', err?.message || err);
+        handleCloudError('Fetch updates', err);
+      }
+    }
+    const updates = safeReadJsonSync<ImportantUpdate[]>(UPDATES_FILE, []);
+    const sortedSanitized = updates.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+    // Cache the fallback local values too
+    dbCache.updates = { data: sortedSanitized, timestamp: Date.now() };
+
+    return sortedSanitized;
+  })();
+
+  try {
+    return await updatesFetchInFlight;
+  } finally {
+    updatesFetchInFlight = null;
+  }
 }
 
 // Save all updates (strict retryable cloud confirmation)
@@ -4532,6 +4571,10 @@ export async function reconcileWalletsFromLeads(): Promise<Wallet[]> {
   // 1. Read existing local + cloud wallets to preserve existing debits and custom manual adjustments
   const existingWallets = await getWallets(true, true);
 
+  const revSettings = await getRevenueTargetSettings();
+  const disableLegacyPostCutoff = revSettings.disableLegacyPerCandidateCredits !== false;
+  const legacyCutoffMs = new Date('2026-12-04T00:00:00.000Z').getTime();
+
   leads.forEach(lead => {
     if (lead.isDeleted) return;
     const rawCoord = (lead.assignedTo || '').trim();
@@ -4552,68 +4595,71 @@ export async function reconcileWalletsFromLeads(): Promise<Wallet[]> {
 
     const wallet = walletsMap.get(coordKey)!;
 
-    // 1. Closed Won
+    // 1. Closed Won (only pre-cutoff historical leads if amount-based policy is active)
     if (lead.stage === 'won') {
       const stageEvent = (lead.timeline || []).find(t => t.text && t.text.includes('Closed Won'));
       const stageHistEvent = (lead.stageHistory || []).find(s => s.newStage === 'won');
       const wonDate = stageHistEvent?.changedAt || stageEvent?.timestamp || lead.updatedAt || lead.createdAt || new Date().toISOString();
-      const isNewPolicy = new Date(wonDate).getTime() >= new Date('2026-11-04T00:00:00.000Z').getTime();
+      const wonMs = new Date(wonDate).getTime();
+      if (!disableLegacyPostCutoff || isNaN(wonMs) || wonMs < legacyCutoffMs) {
+        const isNewPolicy = wonMs >= new Date('2026-11-04T00:00:00.000Z').getTime();
 
-      if (isNewPolicy) {
-        const beneficiaries = buildNov04WonBeneficiaries({
-          leadId: lead.id,
-          normCoord: coordKey,
-          coordDisplayName: wallet.displayName,
-          candidateName: lead.name,
-          projectName: lead.project,
-          countryName: lead.country,
-          rules
-        });
-        for (const b of beneficiaries) {
-          const targetWallet = walletsMap.get(b.username);
-          if (targetWallet) {
-            targetWallet.transactions.push({
-              id: b.txId,
+        if (isNewPolicy) {
+          const beneficiaries = buildNov04WonBeneficiaries({
+            leadId: lead.id,
+            normCoord: coordKey,
+            coordDisplayName: wallet.displayName,
+            candidateName: lead.name,
+            projectName: lead.project,
+            countryName: lead.country,
+            rules
+          });
+          for (const b of beneficiaries) {
+            const targetWallet = walletsMap.get(b.username);
+            if (targetWallet) {
+              targetWallet.transactions.push({
+                id: b.txId,
+                type: 'credit',
+                amount: b.amount,
+                reason: b.reason,
+                timestamp: wonDate,
+                leadId: lead.id
+              });
+            }
+          }
+        } else {
+          // Historical baseline rules preserved for leads won before 04 Nov 2026
+          const incentiveAmount = resolveWonIncentiveAmount(lead.project, lead.country, rules);
+
+          wallet.transactions.push({
+            id: `tx_${Date.now()}_won_${lead.id}`,
+            type: 'credit',
+            amount: incentiveAmount,
+            reason: `Closed Won incentive for candidate: ${lead.name} (Project: ${lead.project || 'General'}, Country: ${lead.country || 'Unknown'})`,
+            timestamp: wonDate,
+            leadId: lead.id
+          });
+
+          // Sachin Saha Override Bonus
+          if (coordKey !== 'sachinsaha' && (incentiveAmount === 400 || incentiveAmount === 1000)) {
+            const sachinBonus = incentiveAmount === 400 ? 100 : 200;
+            const sachinWallet = walletsMap.get('sachinsaha')!;
+            sachinWallet.transactions.push({
+              id: `tx_${Date.now()}_sachin_${lead.id}`,
               type: 'credit',
-              amount: b.amount,
-              reason: b.reason,
+              amount: sachinBonus,
+              reason: `Sachin Saha Override Bonus (Sale by: ${wallet.displayName}) for candidate: ${lead.name} (Project: ${lead.project || 'General'}, Country: ${lead.country || 'Unknown'})`,
               timestamp: wonDate,
               leadId: lead.id
             });
           }
         }
-      } else {
-        // Historical baseline rules preserved for leads won before 04 Nov 2026
-        const incentiveAmount = resolveWonIncentiveAmount(lead.project, lead.country, rules);
-
-        wallet.transactions.push({
-          id: `tx_${Date.now()}_won_${lead.id}`,
-          type: 'credit',
-          amount: incentiveAmount,
-          reason: `Closed Won incentive for candidate: ${lead.name} (Project: ${lead.project || 'General'}, Country: ${lead.country || 'Unknown'})`,
-          timestamp: wonDate,
-          leadId: lead.id
-        });
-
-        // Sachin Saha Override Bonus
-        if (coordKey !== 'sachinsaha' && (incentiveAmount === 400 || incentiveAmount === 1000)) {
-          const sachinBonus = incentiveAmount === 400 ? 100 : 200;
-          const sachinWallet = walletsMap.get('sachinsaha')!;
-          sachinWallet.transactions.push({
-            id: `tx_${Date.now()}_sachin_${lead.id}`,
-            type: 'credit',
-            amount: sachinBonus,
-            reason: `Sachin Saha Override Bonus (Sale by: ${wallet.displayName}) for candidate: ${lead.name} (Project: ${lead.project || 'General'}, Country: ${lead.country || 'Unknown'})`,
-            timestamp: wonDate,
-            leadId: lead.id
-          });
-        }
       }
     }
 
-    // 2. Office Visited (INR 11)
+    // 2. Office Visited (INR 11) - ALWAYS LIVE
     if (lead.docOfficeVisited) {
-      const ovDate = lead.updatedAt || lead.createdAt || new Date().toISOString();
+      const ovDate = lead.docOfficeVisitedAt || lead.updatedAt || lead.createdAt || new Date().toISOString();
       wallet.transactions.push({
         id: `tx_${Date.now()}_ov_${lead.id}`,
         type: 'credit',
@@ -4624,9 +4670,9 @@ export async function reconcileWalletsFromLeads(): Promise<Wallet[]> {
       });
     }
 
-    // 3. Interview Attended (INR 11)
+    // 3. Interview Attended (INR 11) - ALWAYS LIVE
     if (lead.docInterviewAttended) {
-      const iaDate = lead.updatedAt || lead.createdAt || new Date().toISOString();
+      const iaDate = lead.docInterviewAttendedAt || lead.updatedAt || lead.createdAt || new Date().toISOString();
       wallet.transactions.push({
         id: `tx_${Date.now()}_ia_${lead.id}`,
         type: 'credit',
@@ -4894,7 +4940,7 @@ async function fetchCloudLedgerEntries(): Promise<Array<{ username: string; tran
   const entries: Array<{ username: string; transaction: WalletTransaction; deleted?: boolean }> = [];
   if (!checkCloudStatus()) return entries;
   try {
-    const snap = await runWithTimeout(getDocs(collection(db, 'wallet_ledger')), 15000);
+    const snap = await runWithTimeout(getDocs(collection(db, 'wallet_ledger')), 25000);
     snap.forEach(docSnap => {
       const data = docSnap.data();
       if (!data) return;
@@ -5370,21 +5416,19 @@ export async function initializeWalletsDatabase() {
   const localWallets = safeReadJsonSync<Wallet[]>(WALLETS_FILE, []);
   const localHasData = localWallets.length > 0 && localWallets.some(w => (w.balance || 0) > 0 || (w.transactions && w.transactions.length > 0));
 
-  if (checkCloudStatus()) {
+  if (!localHasData && checkCloudStatus()) {
     try {
       const q = query(collection(db, 'wallets'), limit(1));
-      const snapshot = await runWithTimeout(getDocs(q), 15000);
-      if (snapshot.empty) {
-        if (localHasData) {
-          console.log('[Firestore Client] Uploading existing local wallets with balance to Cloud Firestore...');
-          const batch = writeBatch(db);
-          localWallets.forEach(w => {
-            const docRef = doc(db, 'wallets', w.id);
-            batch.set(docRef, cleanForFirestore(w));
-          });
-          await runWithTimeout(batch.commit(), 15000);
-          console.log('[Firestore Client] Uploaded existing wallets successfully.');
-        }
+      const snapshot = await runWithTimeout(getDocs(q), 20000);
+      if (snapshot.empty && localHasData) {
+        console.log('[Firestore Client] Uploading existing local wallets with balance to Cloud Firestore...');
+        const batch = writeBatch(db);
+        localWallets.forEach(w => {
+          const docRef = doc(db, 'wallets', w.id);
+          batch.set(docRef, cleanForFirestore(w));
+        });
+        await runWithTimeout(batch.commit(), 20000);
+        console.log('[Firestore Client] Uploaded existing wallets successfully.');
       }
     } catch (err: any) {
       console.warn('[Firestore Client] Notice: Cloud check/seed for wallets deferred to local file:', err?.message || err);
@@ -5407,6 +5451,8 @@ function normalizeAndComputeWallet(w: Wallet, deletedTxIds: Set<string>): Wallet
   };
 }
 
+let walletsFetchInFlight: Promise<Wallet[]> | null = null;
+
 export async function getWallets(forceRefresh = false, includeCloudLedger = false): Promise<Wallet[]> {
   await initializeWalletsDatabase();
 
@@ -5414,12 +5460,17 @@ export async function getWallets(forceRefresh = false, includeCloudLedger = fals
     return dbCache.wallets.data;
   }
 
-  const tombstones = await getWalletTombstones(forceRefresh);
-  const deletedTxIds = new Set(tombstones.map(t => t.txId));
+  if (!forceRefresh && !includeCloudLedger && walletsFetchInFlight) {
+    return walletsFetchInFlight;
+  }
 
-  if (checkCloudStatus()) {
-    try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'wallets')), 12000);
+  const runFetch = async (): Promise<Wallet[]> => {
+    const tombstones = await getWalletTombstones(forceRefresh);
+    const deletedTxIds = new Set(tombstones.map(t => t.txId));
+
+    if (checkCloudStatus()) {
+      try {
+        const snapshot = await runWithTimeout(getDocs(collection(db, 'wallets')), 25000);
       const cloudWallets: Wallet[] = [];
       const cloudWalletByUser = new Map<string, Wallet>();
       snapshot.forEach(docSnap => {
@@ -5554,28 +5605,39 @@ export async function getWallets(forceRefresh = false, includeCloudLedger = fals
         persistTransactionsToCloudLedger(unsyncedLedgerEntries).catch(() => {});
       }
 
-      return effectiveWallets;
-    } catch (err: any) {
-      console.error('[Firestore Client] Failed to fetch wallets from cloud, falling back to local + audit ledger:', err);
-      handleCloudError(err);
+        return effectiveWallets;
+      } catch (err: any) {
+        console.warn('[Firestore Client] Wallets cloud fetch deferred to local + audit ledger:', err?.message || err);
+        handleCloudError('Fetch wallets', err);
+      }
     }
-  }
 
-  // Offline / Local fallback: also union WALLET_LEDGER_FILE so local audit entries are never dropped
-  const localWallets = safeReadJsonSync<Wallet[]>(WALLETS_FILE, []);
-  const ledgerMap = new Map<string, Wallet>();
-  localWallets.forEach(lw => ledgerMap.set(lw.username.toLowerCase(), { ...lw, transactions: [...(lw.transactions || [])] }));
-  for (const entry of readLocalLedgerEntries()) {
-    if (deletedTxIds.has(entry.transaction.id)) continue;
-    const u = entry.username.toLowerCase();
-    const target = ledgerMap.get(u);
-    if (target && !target.transactions.some(t => t.id === entry.transaction.id)) {
-      target.transactions.push(entry.transaction);
+    // Offline / Local fallback: also union WALLET_LEDGER_FILE so local audit entries are never dropped
+    const localWallets = safeReadJsonSync<Wallet[]>(WALLETS_FILE, []);
+    const ledgerMap = new Map<string, Wallet>();
+    localWallets.forEach(lw => ledgerMap.set(lw.username.toLowerCase(), { ...lw, transactions: [...(lw.transactions || [])] }));
+    for (const entry of readLocalLedgerEntries()) {
+      if (deletedTxIds.has(entry.transaction.id)) continue;
+      const u = entry.username.toLowerCase();
+      const target = ledgerMap.get(u);
+      if (target && !target.transactions.some(t => t.id === entry.transaction.id)) {
+        target.transactions.push(entry.transaction);
+      }
+    }
+    const wallets = Array.from(ledgerMap.values()).map(w => normalizeAndComputeWallet(w, deletedTxIds));
+    dbCache.wallets = { data: wallets, timestamp: Date.now() };
+    return wallets;
+  };
+
+  if (!forceRefresh && !includeCloudLedger) {
+    walletsFetchInFlight = runFetch();
+    try {
+      return await walletsFetchInFlight;
+    } finally {
+      walletsFetchInFlight = null;
     }
   }
-  const wallets = Array.from(ledgerMap.values()).map(w => normalizeAndComputeWallet(w, deletedTxIds));
-  dbCache.wallets = { data: wallets, timestamp: Date.now() };
-  return wallets;
+  return runFetch();
 }
 
 async function saveWalletsInternal(
@@ -5847,13 +5909,17 @@ export async function ensureWalletIntegrityFromLeads(): Promise<{ healedCount: n
     const healedDetails: string[] = [];
     const newlyCreatedLedgerItems: Array<{ username: string; transaction: WalletTransaction; reasonDetails: string }> = [];
 
+    const revSettings = await getRevenueTargetSettings();
+    const disableLegacyPostCutoff = revSettings.disableLegacyPerCandidateCredits !== false;
+    const legacyCutoffMs = new Date('2026-12-04T00:00:00.000Z').getTime();
+
     for (const lead of leads) {
       if (!lead || lead.isDeleted) continue;
       const rawCoord = (lead.assignedTo || '').trim();
       if (!rawCoord || rawCoord.toLowerCase() === 'unassigned' || rawCoord.toLowerCase() === 'all') continue;
       const normCoord = normalizeCoordUsername(rawCoord);
 
-      // 1. Check active WON leads: restore missing team shares & rule-based shortfalls unless intentionally deleted
+      // 1. Check active WON leads: restore missing team shares & rule-based shortfalls unless intentionally deleted (pre-cutoff when legacy disabled)
       if (lead.stage === 'won') {
         const hasAnyWonTxAcrossWallets = wallets.some(w =>
           (w.transactions || []).some(t =>
@@ -5865,11 +5931,14 @@ export async function ensureWalletIntegrityFromLeads(): Promise<{ healedCount: n
           t.leadId === lead.id && (t.reason?.includes('Closed Won') || t.reason?.includes('Won Share') || t.reason?.includes('Override Bonus'))
         );
 
-        if (hasAnyWonTxAcrossWallets || !wasWonManuallyDeleted) {
-          const stageHist = [...(lead.stageHistory || [])].reverse().find(s => s.newStage === 'won');
-          const timelineHist = [...(lead.timeline || [])].reverse().find(t => t.text && t.text.includes('Closed Won'));
-          const wonDate = stageHist?.changedAt || timelineHist?.timestamp || lead.updatedAt || lead.createdAt || new Date().toISOString();
-          const isNewPolicy = new Date(wonDate).getTime() >= new Date('2026-11-04T00:00:00.000Z').getTime();
+        const stageHist = [...(lead.stageHistory || [])].reverse().find(s => s.newStage === 'won');
+        const timelineHist = [...(lead.timeline || [])].reverse().find(t => t.text && t.text.includes('Closed Won'));
+        const wonDate = stageHist?.changedAt || timelineHist?.timestamp || lead.updatedAt || lead.createdAt || new Date().toISOString();
+        const wonMs = new Date(wonDate).getTime();
+        const withinLegacyWindow = !disableLegacyPostCutoff || isNaN(wonMs) || wonMs < legacyCutoffMs;
+
+        if (withinLegacyWindow && (hasAnyWonTxAcrossWallets || !wasWonManuallyDeleted)) {
+          const isNewPolicy = wonMs >= new Date('2026-11-04T00:00:00.000Z').getTime();
 
           const pName = lead.project || 'General';
           const cName = lead.country || 'Unknown';
@@ -5956,8 +6025,9 @@ export async function ensureWalletIntegrityFromLeads(): Promise<{ healedCount: n
         }
       }
 
-      // 2. Check tracked Office Visited milestone (JOISHI_LEPCHA_12-11-2026 & any lead stamped with docOfficeVisitedAt)
+      // 2. Check tracked Office Visited milestone (INR 11 incentive remains LIVE)
       if (lead.docOfficeVisited && (lead.docOfficeVisitedAt || lead.id === 'JOISHI_LEPCHA_12-11-2026')) {
+        const ovTimestamp = lead.docOfficeVisitedAt || lead.updatedAt || new Date().toISOString();
         const hasOvTx = wallets.some(w =>
           (w.transactions || []).some(t =>
             t.leadId === lead.id && (t.reason?.includes('Office Visited Incentive') || t.reason?.includes('Interview Attended / Office Visited'))
@@ -5967,7 +6037,6 @@ export async function ensureWalletIntegrityFromLeads(): Promise<{ healedCount: n
         const ovTxId = toSafeFirestoreDocId(`tx_ov_${lead.id}`);
         if (!hasOvTx && !wasOvDeleted && !deletedTxIds.has(ovTxId)) {
           const w = ensureWalletObj(normCoord);
-          const ovTimestamp = lead.docOfficeVisitedAt || lead.updatedAt || new Date().toISOString();
           const tx: WalletTransaction = {
             id: ovTxId,
             type: 'credit',
@@ -5984,7 +6053,7 @@ export async function ensureWalletIntegrityFromLeads(): Promise<{ healedCount: n
         }
       }
 
-      // 3. Check tracked Interview Attended milestone (any lead stamped with docInterviewAttendedAt)
+      // 3. Check tracked Interview Attended milestone (INR 11 incentive remains LIVE)
       if (lead.docInterviewAttended && lead.docInterviewAttendedAt) {
         const hasIaTx = wallets.some(w =>
           (w.transactions || []).some(t =>
@@ -6423,6 +6492,576 @@ export async function settleMonthlyTargetPayout(monthKey?: string, note?: string
         : `Payout already settled previously for ${progress.monthLabel}.`
     };
   });
+}
+
+// ==========================================
+// AMOUNT-BASED REVENUE INCENTIVE SLABS & CGP OPERATIONS AUTO-SYNC
+// ==========================================
+
+function getDefaultRevenueTargetSettings(): RevenueTargetSettings {
+  return {
+    defaultMonthlyTargetAmount: 300000,
+    slabs: [
+      { id: 'slab_2l', label: '2 Lac Milestone', minAmount: 200000, percent: 1 },
+      { id: 'slab_3l', label: '3 Lac Target', minAmount: 300000, percent: 3 }
+    ],
+    payoutMode: 'percent_of_achieved',
+    coordinatorConfigs: {},
+    excludedCoordinators: [
+      'admin', 'test', 'safety-status', 'nishant', 'sachinsaha', 'sachin',
+      'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen'
+    ],
+    eligibleEnrollmentFromDate: '2026-12-01',
+    eligibleCandidateExceptions: ['CGP-2775', 'SADEN-TAMANG-30-11-2026'],
+    disableLegacyPerCandidateCredits: true,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function sanitizeSlabs(slabsInput: any): IncentiveSlab[] {
+  if (!Array.isArray(slabsInput) || slabsInput.length === 0) {
+    return getDefaultRevenueTargetSettings().slabs;
+  }
+  const cleaned = slabsInput
+    .map((s, idx) => ({
+      id: String(s?.id || `slab_${idx}_${Date.now()}`).trim(),
+      label: String(s?.label || '').trim() || `Slab ${idx + 1}`,
+      minAmount: Math.max(1, Number(s?.minAmount) || 0),
+      percent: Math.max(0, Number(s?.percent) || 0)
+    }))
+    .filter(s => s.minAmount > 0)
+    .sort((a, b) => a.minAmount - b.minAmount);
+  return cleaned.length > 0 ? cleaned : getDefaultRevenueTargetSettings().slabs;
+}
+
+let revenueTargetSettingsInFlight: Promise<RevenueTargetSettings> | null = null;
+
+export async function getRevenueTargetSettings(): Promise<RevenueTargetSettings> {
+  const defaults = getDefaultRevenueTargetSettings();
+  if (dbCache.revenue_target && (Date.now() - dbCache.revenue_target.timestamp < CACHE_TTL_MS)) {
+    return dbCache.revenue_target.data;
+  }
+
+  if (revenueTargetSettingsInFlight) {
+    return revenueTargetSettingsInFlight;
+  }
+
+  revenueTargetSettingsInFlight = (async (): Promise<RevenueTargetSettings> => {
+    if (checkCloudStatus()) {
+      try {
+        const docSnap = await runWithTimeout(getDoc(doc(db, 'settings', 'revenue_incentive_slabs')), 25000);
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          const settings: RevenueTargetSettings = {
+            defaultMonthlyTargetAmount: Number(data.defaultMonthlyTargetAmount) > 0 ? Number(data.defaultMonthlyTargetAmount) : defaults.defaultMonthlyTargetAmount,
+            slabs: sanitizeSlabs(data.slabs),
+            payoutMode: data.payoutMode === 'percent_of_milestone' ? 'percent_of_milestone' : 'percent_of_achieved',
+            coordinatorConfigs: (data.coordinatorConfigs && typeof data.coordinatorConfigs === 'object') ? data.coordinatorConfigs : {},
+            excludedCoordinators: Array.from(new Set([
+              ...defaults.excludedCoordinators,
+              ...(Array.isArray(data.excludedCoordinators) ? data.excludedCoordinators.map((x: any) => normalizeCoordUsername(x)).filter(Boolean) : [])
+            ])),
+            eligibleEnrollmentFromDate: normalizeIsoDateString(data.eligibleEnrollmentFromDate) || defaults.eligibleEnrollmentFromDate,
+            eligibleCandidateExceptions: Array.from(new Set([
+              ...(defaults.eligibleCandidateExceptions || []),
+              ...(Array.isArray(data.eligibleCandidateExceptions) ? data.eligibleCandidateExceptions.map((x: any) => String(x || '').trim()).filter(Boolean) : [])
+            ])),
+            disableLegacyPerCandidateCredits: data.disableLegacyPerCandidateCredits !== false,
+            updatedAt: data.updatedAt || new Date().toISOString()
+          };
+          dbCache.revenue_target = { data: settings, timestamp: Date.now() };
+          safeWriteJsonSync(REVENUE_TARGET_FILE, settings);
+          return settings;
+        }
+      } catch (err: any) {
+        console.warn('[Firestore] Cloud read for revenue_incentive_slabs deferred to local cache:', err?.message || err);
+        handleCloudError('revenue_incentive_slabs', err);
+      }
+    }
+
+    const localSettings = safeReadJsonSync<RevenueTargetSettings>(REVENUE_TARGET_FILE, defaults);
+    localSettings.slabs = sanitizeSlabs(localSettings.slabs);
+    localSettings.excludedCoordinators = Array.from(new Set([
+      ...defaults.excludedCoordinators,
+      ...(Array.isArray(localSettings.excludedCoordinators) ? localSettings.excludedCoordinators.map(x => normalizeCoordUsername(x)).filter(Boolean) : [])
+    ]));
+    localSettings.eligibleEnrollmentFromDate = normalizeIsoDateString(localSettings.eligibleEnrollmentFromDate) || defaults.eligibleEnrollmentFromDate;
+    localSettings.eligibleCandidateExceptions = Array.from(new Set([
+      ...(defaults.eligibleCandidateExceptions || []),
+      ...(Array.isArray(localSettings.eligibleCandidateExceptions) ? localSettings.eligibleCandidateExceptions.map(x => String(x || '').trim()).filter(Boolean) : [])
+    ]));
+    dbCache.revenue_target = { data: localSettings, timestamp: Date.now() };
+    return localSettings;
+  })();
+
+  try {
+    return await revenueTargetSettingsInFlight;
+  } finally {
+    revenueTargetSettingsInFlight = null;
+  }
+}
+
+export async function saveRevenueTargetSettings(input: Partial<RevenueTargetSettings>): Promise<RevenueTargetSettings> {
+  return dbMutex.run(async () => {
+    const current = await getRevenueTargetSettings();
+    const cleanedConfigs: Record<string, { username: string; monthlyTargetAmount: number; slabs?: IncentiveSlab[] }> = {};
+    const rawConfigs = input.coordinatorConfigs !== undefined ? input.coordinatorConfigs : (current.coordinatorConfigs || {});
+    if (rawConfigs && typeof rawConfigs === 'object') {
+      for (const [k, v] of Object.entries(rawConfigs)) {
+        if (!v) continue;
+        const cleanU = normalizeCoordUsername(v.username || k);
+        const amt = Number(v.monthlyTargetAmount);
+        if (cleanU && amt > 0) {
+          cleanedConfigs[cleanU] = {
+            username: cleanU,
+            monthlyTargetAmount: amt,
+            ...(Array.isArray(v.slabs) && v.slabs.length > 0 ? { slabs: sanitizeSlabs(v.slabs) } : {})
+          };
+        }
+      }
+    }
+
+    const updated: RevenueTargetSettings = {
+      defaultMonthlyTargetAmount: Number(input.defaultMonthlyTargetAmount) > 0 ? Number(input.defaultMonthlyTargetAmount) : current.defaultMonthlyTargetAmount,
+      slabs: input.slabs ? sanitizeSlabs(input.slabs) : sanitizeSlabs(current.slabs),
+      payoutMode: input.payoutMode === 'percent_of_milestone'
+        ? 'percent_of_milestone'
+        : input.payoutMode === 'percent_of_achieved'
+          ? 'percent_of_achieved'
+          : current.payoutMode,
+      coordinatorConfigs: cleanedConfigs,
+      excludedCoordinators: Array.isArray(input.excludedCoordinators) ? input.excludedCoordinators.map(x => normalizeCoordUsername(x)) : current.excludedCoordinators,
+      eligibleEnrollmentFromDate: normalizeIsoDateString(input.eligibleEnrollmentFromDate) || current.eligibleEnrollmentFromDate || '2026-12-01',
+      eligibleCandidateExceptions: Array.isArray(input.eligibleCandidateExceptions)
+        ? Array.from(new Set(['CGP-2775', 'SADEN-TAMANG-30-11-2026', ...input.eligibleCandidateExceptions.map(x => String(x || '').trim()).filter(Boolean)]))
+        : (current.eligibleCandidateExceptions || ['CGP-2775', 'SADEN-TAMANG-30-11-2026']),
+      disableLegacyPerCandidateCredits: input.disableLegacyPerCandidateCredits !== undefined
+        ? Boolean(input.disableLegacyPerCandidateCredits)
+        : current.disableLegacyPerCandidateCredits,
+      updatedAt: new Date().toISOString()
+    };
+
+    dbCache.revenue_target = { data: updated, timestamp: Date.now() };
+    safeWriteJsonSync(REVENUE_TARGET_FILE, updated);
+
+    if (db) {
+      await commitCloudWriteWithRetry(
+        () => setDoc(doc(db, 'settings', 'revenue_incentive_slabs'), cleanForFirestore(updated)),
+        OperationType.WRITE,
+        'settings/revenue_incentive_slabs',
+        'saveRevenueTargetSettings'
+      );
+    }
+
+    return updated;
+  });
+}
+
+function getCoordRoleLabel(username: string): string {
+  const cleanU = normalizeCoordUsername(username);
+  if (cleanU === 'bishwo') return 'BDM';
+  if (cleanU === 'priya' || cleanU === 'edenla') return 'Manager';
+  if (cleanU === 'shreya') return 'TL';
+  if (cleanU === 'sachinsaha') return 'Digital Marketer';
+  if (TEAM_ROLES.TELECALLERS.includes(cleanU)) return 'Telecaller';
+  return 'Coordinator';
+}
+
+function normalizeIsoDateString(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const ymdSlash = s.match(/^(\d{4})\/(\d{2})\/(\d{2})/);
+  if (ymdSlash) return `${ymdSlash[1]}-${ymdSlash[2]}-${ymdSlash[3]}`;
+  const dmy = s.match(/^(\d{2})[-\/](\d{2})[-\/](\d{4})/);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  return '';
+}
+
+function isEligibleEntryForNewIncentive(
+  entry: { candidateId?: string; enrollNo?: string; candidateName?: string; coordinatorUsername?: string; enrollmentDate?: string },
+  settings: RevenueTargetSettings
+): boolean {
+  const cutoff = normalizeIsoDateString(settings.eligibleEnrollmentFromDate) || '2026-12-01';
+  const exceptions = new Set(
+    ['CGP-2775', 'SADEN-TAMANG-30-11-2026', ...(settings.eligibleCandidateExceptions || [])]
+      .map(x => String(x || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+
+  const enrollNoUpper = String(entry.enrollNo || '').trim().toUpperCase();
+  const candIdUpper = String(entry.candidateId || '').trim().toUpperCase();
+  const candNameLower = String(entry.candidateName || '').trim().toLowerCase();
+  const coordLower = String(entry.coordinatorUsername || '').trim().toLowerCase();
+
+  if ((enrollNoUpper && exceptions.has(enrollNoUpper)) || (candIdUpper && exceptions.has(candIdUpper))) {
+    return true;
+  }
+  // Explicit business rule: Saden Tamang under Coord Priya is eligible for this new incentive structure
+  if (candNameLower === 'saden tamang' && coordLower === 'priya') {
+    return true;
+  }
+
+  const enrollIso = normalizeIsoDateString(entry.enrollmentDate);
+  return Boolean(enrollIso && enrollIso >= cutoff);
+}
+
+export async function getRevenueTargetSummary(
+  monthKey?: string,
+  options?: { forceOpsRefresh?: boolean; coordinatorFilter?: string; skipAutoSettle?: boolean }
+): Promise<RevenueTargetSummary> {
+  startOpsPaymentsRealtimeListener();
+
+  const [settings, opsResult, coordinators, wallets] = await Promise.all([
+    getRevenueTargetSettings(),
+    getOpsPaymentEntries(Boolean(options?.forceOpsRefresh)),
+    getCoordinators(),
+    getWallets()
+  ]);
+
+  const eligibleOpsEntries = opsResult.entries.filter(e => isEligibleEntryForNewIncentive(e, settings));
+  const cutoffMonth = (normalizeIsoDateString(settings.eligibleEnrollmentFromDate) || '2026-12-01').slice(0, 7);
+
+  const now = new Date();
+  const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const effectiveMonthKey = (monthKey && /^\d{4}-\d{2}$/.test(monthKey)) ? monthKey : currentMonthKey;
+
+  const [yStr, mStr] = effectiveMonthKey.split('-');
+  const monthDate = new Date(parseInt(yStr, 10), parseInt(mStr, 10) - 1, 1);
+  const monthLabel = monthDate.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+
+  // Build sorted list of all relevant months (>= cutoffMonth: current + upcoming months + eligible entry months)
+  const monthSet = new Set<string>([currentMonthKey, effectiveMonthKey]);
+  for (let offset = 0; offset <= 3; offset++) {
+    const dt = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+    monthSet.add(`${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`);
+  }
+  for (const e of eligibleOpsEntries) {
+    if (e.monthKey && e.monthKey >= cutoffMonth) monthSet.add(e.monthKey);
+    if (e.targetMonth && e.targetMonth >= cutoffMonth) monthSet.add(e.targetMonth);
+  }
+  const availableMonths = Array.from(monthSet).filter(m => /^\d{4}-\d{2}$/.test(m)).sort((a, b) => b.localeCompare(a));
+
+  const excludedSet = new Set(
+    [
+      'admin',
+      'test',
+      'safety-status',
+      'nishant',
+      'sachinsaha',
+      'sachin',
+      'anjali',
+      'anjalim',
+      'monika',
+      'monica',
+      'rinzing',
+      'sangita',
+      'sangeeta',
+      'dechen',
+      ...(settings.excludedCoordinators || [])
+    ].map(x => normalizeCoordUsername(x))
+  );
+
+  // Build candidate coordinator usernames from active CRM staff + core race staff + anyone appearing in eligible CGP Operations entries
+  const coordMap = new Map<string, { username: string; displayName: string; role: string }>();
+  for (const c of coordinators) {
+    if (c.isDeleted) continue;
+    const cleanU = normalizeCoordUsername(c.username);
+    const cleanDisplay = normalizeCoordUsername(c.displayName);
+    if (!cleanU || excludedSet.has(cleanU) || (cleanDisplay && excludedSet.has(cleanDisplay)) || c.role === 'admin') continue;
+    coordMap.set(cleanU, {
+      username: cleanU,
+      displayName: c.displayName || c.username,
+      role: getCoordRoleLabel(cleanU)
+    });
+  }
+  const coreRaceFallbacks: Array<{ username: string; displayName: string }> = [
+    { username: 'maryada', displayName: 'Maryada' },
+    { username: 'bishwo', displayName: 'Bishwo Rai' }
+  ];
+  for (const fb of coreRaceFallbacks) {
+    if (!excludedSet.has(fb.username) && !coordMap.has(fb.username)) {
+      coordMap.set(fb.username, {
+        username: fb.username,
+        displayName: fb.displayName,
+        role: getCoordRoleLabel(fb.username)
+      });
+    }
+  }
+  for (const e of eligibleOpsEntries) {
+    const cleanU = e.coordinatorUsername;
+    if (!cleanU || excludedSet.has(cleanU)) continue;
+    if (!coordMap.has(cleanU)) {
+      coordMap.set(cleanU, {
+        username: cleanU,
+        displayName: e.coordinatorRaw || cleanU,
+        role: getCoordRoleLabel(cleanU)
+      });
+    }
+  }
+
+  const filterCoord = options?.coordinatorFilter ? normalizeCoordUsername(options.coordinatorFilter) : '';
+  const targetUsernames = filterCoord
+    ? [filterCoord]
+    : Array.from(coordMap.keys());
+
+  const coordProgressList: CoordinatorRevenueProgress[] = [];
+
+  for (const u of targetUsernames) {
+    const meta = coordMap.get(u) || {
+      username: u,
+      displayName: u.charAt(0).toUpperCase() + u.slice(1),
+      role: getCoordRoleLabel(u)
+    };
+    const overrideCfg = settings.coordinatorConfigs?.[u];
+    const monthlyTargetAmount = overrideCfg?.monthlyTargetAmount && overrideCfg.monthlyTargetAmount > 0
+      ? overrideCfg.monthlyTargetAmount
+      : settings.defaultMonthlyTargetAmount;
+    const coordSlabs = sanitizeSlabs(overrideCfg?.slabs && overrideCfg.slabs.length > 0 ? overrideCfg.slabs : settings.slabs);
+
+    const paidEntries = eligibleOpsEntries.filter(
+      e => e.status === 'Paid' && e.monthKey === effectiveMonthKey && e.coordinatorUsername === u
+    );
+    const pendingPipelineEntries = eligibleOpsEntries.filter(
+      e => e.status === 'Pending' && e.monthKey === effectiveMonthKey && e.coordinatorUsername === u
+    );
+
+    const achievedAmount = paidEntries.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const scheduledPendingAmount = pendingPipelineEntries.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const pendingToTargetAmount = Math.max(0, monthlyTargetAmount - achievedAmount);
+    const progressPercent = monthlyTargetAmount > 0
+      ? Math.min(100, Math.round((achievedAmount / monthlyTargetAmount) * 100))
+      : 100;
+
+    let activeSlab: IncentiveSlab | null = null;
+    for (const s of coordSlabs) {
+      if (achievedAmount >= s.minAmount) {
+        activeSlab = s;
+      }
+    }
+    const nextSlabRaw = coordSlabs.find(s => s.minAmount > achievedAmount) || null;
+    const nextSlab = nextSlabRaw
+      ? { ...nextSlabRaw, amountRemaining: Math.max(0, nextSlabRaw.minAmount - achievedAmount) }
+      : null;
+
+    let earnedIncentiveAmount = 0;
+    if (activeSlab) {
+      earnedIncentiveAmount = settings.payoutMode === 'percent_of_milestone'
+        ? Math.round((activeSlab.minAmount * activeSlab.percent) / 100)
+        : Math.round((achievedAmount * activeSlab.percent) / 100);
+    }
+
+    // Check wallet settlements for this month + coordinator
+    const settlementKey = `monthly_rev_${effectiveMonthKey}_${u}`;
+    const wallet = wallets.find(w => w.username.toLowerCase() === u);
+    const settledTxs = (wallet?.transactions || []).filter(
+      t => t.type === 'credit' && t.leadId === settlementKey
+    );
+    const settledAmount = settledTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const latestSettledTx = settledTxs[0];
+    const isSettledForMonth = earnedIncentiveAmount > 0
+      ? settledAmount >= earnedIncentiveAmount
+      : settledAmount > 0;
+
+    coordProgressList.push({
+      username: u,
+      displayName: meta.displayName,
+      role: meta.role,
+      monthlyTargetAmount,
+      slabs: coordSlabs,
+      achievedAmount,
+      pendingToTargetAmount,
+      scheduledPendingAmount,
+      progressPercent,
+      activeSlab,
+      nextSlab,
+      earnedIncentiveAmount,
+      isSettledForMonth,
+      settledAmount,
+      settledAt: latestSettledTx?.timestamp || null,
+      paidEntries,
+      pendingPipelineEntries
+    });
+  }
+
+  // Sort strictly by fixed roster order: 1. Maryada, 2. Joyce, 3. Sarina, 4. Priya, 5. Edenla, 6. Shreya, 7. Bishwo Rai
+  const coordDisplayOrder = ['maryada', 'joyce', 'sarina', 'priya', 'edenla', 'shreya', 'bishwo'];
+  coordProgressList.sort((a, b) => {
+    const idxA = coordDisplayOrder.indexOf(a.username.toLowerCase());
+    const idxB = coordDisplayOrder.indexOf(b.username.toLowerCase());
+    const rankA = idxA === -1 ? Number.MAX_SAFE_INTEGER : idxA;
+    const rankB = idxB === -1 ? Number.MAX_SAFE_INTEGER : idxB;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  // Unassigned operations payments ONLY visible to Admins (never agents!)
+  const unassignedPaidEntries = filterCoord
+    ? []
+    : eligibleOpsEntries.filter(e => e.status === 'Paid' && e.monthKey === effectiveMonthKey && !e.coordinatorUsername);
+  const unassignedPendingEntries = filterCoord
+    ? []
+    : eligibleOpsEntries.filter(e => e.status === 'Pending' && e.monthKey === effectiveMonthKey && !e.coordinatorUsername);
+
+  const totals = coordProgressList.reduce(
+    (acc, c) => {
+      acc.achievedAmount += c.achievedAmount;
+      acc.targetAmount += c.monthlyTargetAmount;
+      acc.pendingToTargetAmount += c.pendingToTargetAmount;
+      acc.earnedIncentiveAmount += c.earnedIncentiveAmount;
+      acc.scheduledPendingAmount += c.scheduledPendingAmount;
+      return acc;
+    },
+    { achievedAmount: 0, targetAmount: 0, pendingToTargetAmount: 0, earnedIncentiveAmount: 0, scheduledPendingAmount: 0 }
+  );
+
+  // Auto-credit reached 2L / 3L / configured milestone slabs directly to Coordinators Ledgers (idempotent)
+  if (!options?.skipAutoSettle) {
+    const needsAutoCredit = coordProgressList.some(
+      c => c.earnedIncentiveAmount > 0 && c.activeSlab && c.earnedIncentiveAmount > c.settledAmount
+    );
+    if (needsAutoCredit) {
+      await autoSettleReachedMilestones(coordProgressList, effectiveMonthKey, monthLabel);
+    }
+  }
+
+  return {
+    monthKey: effectiveMonthKey,
+    monthLabel,
+    availableMonths,
+    lastOpsSyncedAt: opsResult.syncedAt,
+    opsSyncStatus: opsResult.status,
+    opsCandidateCount: opsResult.candidateCount,
+    settings,
+    coordinators: coordProgressList,
+    unassignedPaidEntries,
+    unassignedPendingEntries,
+    totals
+  };
+}
+
+let autoSettleMilestoneLock: Promise<void> = Promise.resolve();
+
+async function autoSettleReachedMilestones(
+  coordProgressList: CoordinatorRevenueProgress[],
+  monthKey: string,
+  monthLabel: string
+): Promise<void> {
+  const runTask = async () => {
+    const tombstones = await getWalletTombstones();
+    const deletedTxIds = new Set(tombstones.map(t => t.txId).filter(Boolean));
+
+    for (const c of coordProgressList) {
+      if (c.earnedIncentiveAmount <= 0 || !c.activeSlab) continue;
+      if (c.settledAmount >= c.earnedIncentiveAmount) continue;
+
+      const settlementKey = `monthly_rev_${monthKey}_${c.username}`;
+      const txId = toSafeFirestoreDocId(`tx_rev_${monthKey}_${c.username}_${c.earnedIncentiveAmount}`);
+      if (deletedTxIds.has(txId)) continue;
+
+      try {
+        const freshWallet = await getWalletByUsername(c.username, true);
+        const liveSettledTxs = (freshWallet?.transactions || []).filter(
+          t => t.type === 'credit' && t.leadId === settlementKey
+        );
+        const liveSettledAmount = liveSettledTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+        const deltaNeeded = c.earnedIncentiveAmount - liveSettledAmount;
+
+        if (deltaNeeded <= 0) {
+          c.settledAmount = liveSettledAmount;
+          c.isSettledForMonth = liveSettledAmount >= c.earnedIncentiveAmount;
+          c.settledAt = liveSettledTxs[0]?.timestamp || c.settledAt || null;
+          continue;
+        }
+
+        const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
+        const reason = liveSettledAmount > 0
+          ? `Monthly Revenue Incentive Auto-Credit Top-up (${monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${liveSettledAmount.toLocaleString('en-IN')}`
+          : `Monthly Revenue Milestone Auto-Credit (${monthLabel}): ${slabDesc}`;
+
+        await addWalletTransaction(
+          c.username,
+          'credit',
+          deltaNeeded,
+          reason,
+          settlementKey,
+          { txId, reasonDetails: 'Auto-credited revenue milestone incentive to coordinator ledger' }
+        );
+
+        c.settledAmount = liveSettledAmount + deltaNeeded;
+        c.isSettledForMonth = c.settledAmount >= c.earnedIncentiveAmount;
+        c.settledAt = new Date().toISOString();
+        console.log(`[Revenue Auto-Credit] Credited INR ${deltaNeeded} to @${c.username} (${c.activeSlab.label} in ${monthLabel})`);
+      } catch (err: any) {
+        console.warn(`[Revenue Auto-Credit] Could not auto-credit @${c.username}:`, err?.message || err);
+      }
+    }
+  };
+
+  autoSettleMilestoneLock = autoSettleMilestoneLock.then(runTask, runTask);
+  await autoSettleMilestoneLock;
+}
+
+export async function settleRevenueIncentivePayout(
+  monthKey?: string,
+  targetUsername?: string,
+  note?: string
+): Promise<{
+  success: boolean;
+  monthKey: string;
+  monthLabel: string;
+  credited: Array<{ username: string; amount: number; achievedAmount: number; slabLabel: string }>;
+  totalCreditedAmount: number;
+  message: string;
+}> {
+  const summary = await getRevenueTargetSummary(monthKey, {
+    forceOpsRefresh: true,
+    coordinatorFilter: targetUsername ? normalizeCoordUsername(targetUsername) : undefined,
+    skipAutoSettle: true
+  });
+
+  const credited: Array<{ username: string; amount: number; achievedAmount: number; slabLabel: string }> = [];
+
+  for (const c of summary.coordinators) {
+    if (c.earnedIncentiveAmount <= 0 || !c.activeSlab) continue;
+    const deltaNeeded = c.earnedIncentiveAmount - c.settledAmount;
+    if (deltaNeeded <= 0) continue;
+
+    const settlementKey = `monthly_rev_${summary.monthKey}_${c.username}`;
+    const txId = toSafeFirestoreDocId(`tx_rev_${summary.monthKey}_${c.username}_${c.earnedIncentiveAmount}`);
+    const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
+    const reason = c.settledAmount > 0
+      ? `Monthly Revenue Incentive Top-up (${summary.monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${c.settledAmount.toLocaleString('en-IN')}${note ? ` | ${note}` : ''}`
+      : `Monthly Revenue Target Incentive (${summary.monthLabel}): ${slabDesc}${note ? ` | ${note}` : ''}`;
+
+    await addWalletTransaction(
+      c.username,
+      'credit',
+      deltaNeeded,
+      reason,
+      settlementKey,
+      { txId }
+    );
+
+    credited.push({
+      username: c.username,
+      amount: deltaNeeded,
+      achievedAmount: c.achievedAmount,
+      slabLabel: c.activeSlab.label
+    });
+  }
+
+  const totalCreditedAmount = credited.reduce((s, x) => s + x.amount, 0);
+  return {
+    success: true,
+    monthKey: summary.monthKey,
+    monthLabel: summary.monthLabel,
+    credited,
+    totalCreditedAmount,
+    message: credited.length > 0
+      ? `Credited INR ${totalCreditedAmount.toLocaleString('en-IN')} across ${credited.map(x => `@${x.username} (+INR ${x.amount.toLocaleString('en-IN')})`).join(', ')} for ${summary.monthLabel}.`
+      : `No pending slab payouts to credit for ${summary.monthLabel}.`
+  };
 }
 
 // ==========================================

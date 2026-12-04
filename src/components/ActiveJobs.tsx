@@ -11,6 +11,7 @@ import {
   X, 
   Loader2, 
   ChevronDown,
+  ChevronUp,
   ShieldCheck,
   AlertCircle,
   Megaphone,
@@ -31,9 +32,12 @@ import {
   ZoomIn,
   Search,
   Archive,
-  RotateCcw
+  RotateCcw,
+  Calendar,
+  Receipt,
+  Layers
 } from 'lucide-react';
-import { Job, ImportantUpdate, Wallet, WalletTransaction, MonthlyTargetProgress } from '../types';
+import { Job, ImportantUpdate, Wallet, WalletTransaction, RevenueTargetSummary, CoordinatorRevenueProgress, IncentiveSlab } from '../types';
 
 interface ActiveJobsProps {
   currentUser: {
@@ -115,88 +119,177 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
     return null;
   }, []);
 
-  // Monthly Won Target & Tier Rates State (Coord Bishwo & Priya)
-  const [monthlyProgress, setMonthlyProgress] = useState<MonthlyTargetProgress | null>(null);
-  const [loadingMonthlyProgress, setLoadingMonthlyProgress] = useState(false);
-  const [isTargetEditModalOpen, setIsTargetEditModalOpen] = useState(false);
-  const [targetWonCountInput, setTargetWonCountInput] = useState<number>(15);
-  const [tier1RateInput, setTier1RateInput] = useState<number>(300);
-  const [tier2RateInput, setTier2RateInput] = useState<number>(150);
-  const [savingTargetSettings, setSavingTargetSettings] = useState(false);
-  const [isSettlingTargetPayout, setIsSettlingTargetPayout] = useState(false);
-  const [showWonLeadsDrawer, setShowWonLeadsDrawer] = useState(false);
+  // Amount-Based Revenue Target & CGP Operations Auto-Sync State
+  const [revenueSummary, setRevenueSummary] = useState<RevenueTargetSummary | null>(null);
+  const [loadingRevenueSummary, setLoadingRevenueSummary] = useState(false);
+  const [syncingOpsNow, setSyncingOpsNow] = useState(false);
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string>('');
+  const [selectedOpsCoordUsername, setSelectedOpsCoordUsername] = useState<string>('');
+  const [opsViewMode, setOpsViewMode] = useState<'paid' | 'pending'>('paid');
+  const [isOpsEntriesExpanded, setIsOpsEntriesExpanded] = useState(false);
+  const [showUnassignedOps, setShowUnassignedOps] = useState(false);
+  const [isSlabEditModalOpen, setIsSlabEditModalOpen] = useState(false);
+  const [editDefaultTarget, setEditDefaultTarget] = useState<number>(300000);
+  const [editPayoutMode, setEditPayoutMode] = useState<'percent_of_achieved' | 'percent_of_milestone'>('percent_of_milestone');
+  const [editSlabs, setEditSlabs] = useState<IncentiveSlab[]>([
+    { id: 'slab_2lac', label: '2 Lac Slab', minAmount: 200000, percent: 1 },
+    { id: 'slab_3lac', label: '3 Lac Slab', minAmount: 300000, percent: 3 }
+  ]);
+  const [savingSlabSettings, setSavingSlabSettings] = useState(false);
+  const [slabModalError, setSlabModalError] = useState<string | null>(null);
+  const [isSettlingRevenue, setIsSettlingRevenue] = useState(false);
+  const [confirmSettleTarget, setConfirmSettleTarget] = useState<{
+    mode: 'all' | 'single';
+    username?: string;
+    displayName?: string;
+    amount: number;
+  } | null>(null);
 
-  const fetchMonthlyTargetProgress = React.useCallback(async (monthKey?: string) => {
-    setLoadingMonthlyProgress(true);
-    try {
-      const url = monthKey ? `/api/monthly-target-progress?month=${encodeURIComponent(monthKey)}` : '/api/monthly-target-progress';
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        setMonthlyProgress(data);
-        setTargetWonCountInput(data.targetWonCount);
-        setTier1RateInput(data.tier1Rate);
-        setTier2RateInput(data.tier2Rate);
-      }
-    } catch (err) {
-      console.error('Failed to load monthly target progress:', err);
-    } finally {
-      setLoadingMonthlyProgress(false);
-    }
+  const formatMonthDropdownLabel = React.useCallback((ym: string) => {
+    if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym;
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(y, m - 1, 1).toLocaleString('en-US', { month: 'short', year: 'numeric' });
   }, []);
 
-  const handleSaveTargetSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingTargetSettings(true);
-    try {
-      const res = await fetch('/api/monthly-target-settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          targetWonCount: Number(targetWonCountInput) || 15,
-          tier1Rate: Number(tier1RateInput) || 300,
-          tier2Rate: Number(tier2RateInput) || 150,
-          targetCoordinators: ['bishwo', 'priya']
-        })
-      });
-      if (!res.ok) throw new Error('Failed to update target settings');
-      setIsTargetEditModalOpen(false);
-      setWalletSuccess('Monthly Target settings updated successfully!');
-      await fetchMonthlyTargetProgress();
-    } catch (err: any) {
-      setWalletError(err.message || 'Error updating settings');
-    } finally {
-      setSavingTargetSettings(false);
+  const fetchRevenueProgress = React.useCallback(async (monthKey?: string, forceRefresh = false) => {
+    if (forceRefresh) {
+      setSyncingOpsNow(true);
+    } else {
+      setLoadingRevenueSummary(true);
     }
-  };
-
-  const handleSettleTargetPayout = async () => {
-    if (!monthlyProgress) return;
-    const confirmMsg = `Settle Month-End Payout for ${monthlyProgress.monthLabel}?\n\n` +
-      `Total Won: ${monthlyProgress.wonCount} candidates\n` +
-      `Rate Applied: INR ${monthlyProgress.applicableRate}/candidate (${monthlyProgress.isTargetAchieved ? 'Target Met' : 'Below Target'})\n` +
-      `Each Coordinator (Bishwo & Priya) will receive: INR ${monthlyProgress.projectedPayoutPerCoord.toLocaleString()} CR.`;
-    
-    if (!window.confirm(confirmMsg)) return;
-
-    setIsSettlingTargetPayout(true);
     try {
-      const res = await fetch('/api/monthly-target-settle', {
+      const params = new URLSearchParams();
+      if (monthKey) params.set('month', monthKey);
+      if (forceRefresh) params.set('refresh', '1');
+      const query = params.toString();
+      const url = query ? `/api/revenue-incentive-progress?${query}` : '/api/revenue-incentive-progress';
+      const res = await fetch(url, {
+        headers: {
+          'x-user-role': currentUser?.role || 'agent',
+          'x-agent-id': currentUser?.username || ''
+        }
+      });
+      if (res.ok) {
+        const data: RevenueTargetSummary = await res.json();
+        setRevenueSummary(data);
+        setSelectedMonthKey(data.monthKey);
+        if (data.settings) {
+          setEditDefaultTarget(data.settings.defaultMonthlyTargetAmount || 300000);
+          setEditPayoutMode(data.settings.payoutMode || 'percent_of_milestone');
+          setEditSlabs(Array.isArray(data.settings.slabs) && data.settings.slabs.length > 0
+            ? data.settings.slabs.map(s => ({ ...s }))
+            : [
+                { id: 'slab_2lac', label: '2 Lac Slab', minAmount: 200000, percent: 1 },
+                { id: 'slab_3lac', label: '3 Lac Slab', minAmount: 300000, percent: 3 }
+              ]);
+        }
+        if (currentUser?.role !== 'admin') {
+          setSelectedOpsCoordUsername((currentUser?.username || '').toLowerCase());
+        } else if (data.coordinators.length > 0) {
+          setSelectedOpsCoordUsername(prev => {
+            if (prev && data.coordinators.some(c => c.username === prev)) return prev;
+            const topActive = data.coordinators.find(c => c.achievedAmount > 0 || c.pendingPipelineEntries.length > 0);
+            return (topActive || data.coordinators[0]).username;
+          });
+        }
+        if (data.coordinators.some(c => c.settledAmount > 0)) {
+          // Ensure Coordinators Ledgers displays any newly auto-credited milestone payouts
+          fetch('/api/wallets', {
+            headers: {
+              'x-user-role': currentUser?.role || 'agent',
+              'x-agent-id': currentUser?.username || ''
+            }
+          }).then(r => r.ok ? r.json() : null).then(wData => {
+            if (Array.isArray(wData)) {
+              setWallets(wData);
+            } else if (wData && typeof wData === 'object' && wData.username) {
+              setSelectedWallet(wData);
+            }
+          }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load revenue incentive progress:', err);
+    } finally {
+      setLoadingRevenueSummary(false);
+      setSyncingOpsNow(false);
+    }
+  }, [currentUser?.role, currentUser?.username]);
+
+  const handleSaveSlabSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSlabModalError(null);
+    const sanitizedSlabs = editSlabs
+      .map((s, idx) => ({
+        id: s.id || `slab_${idx + 1}`,
+        label: (s.label || '').trim() || `${Math.round((Number(s.minAmount) || 0) / 100000)} Lac Slab`,
+        minAmount: Math.max(1000, Number(s.minAmount) || 0),
+        percent: Math.max(0, Number(s.percent) || 0)
+      }))
+      .sort((a, b) => a.minAmount - b.minAmount);
+
+    if (sanitizedSlabs.length === 0) {
+      setSlabModalError('Add at least one incentive slab.');
+      return;
+    }
+
+    setSavingSlabSettings(true);
+    try {
+      const res = await fetch('/api/revenue-incentive-settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-role': currentUser?.role || 'agent',
+          'x-agent-id': currentUser?.username || ''
+        },
         body: JSON.stringify({
-          monthKey: monthlyProgress.monthKey
+          defaultMonthlyTargetAmount: Math.max(10000, Number(editDefaultTarget) || 300000),
+          payoutMode: editPayoutMode,
+          slabs: sanitizedSlabs,
+          coordinatorConfigs: revenueSummary?.settings?.coordinatorConfigs || {},
+          excludedCoordinators: revenueSummary?.settings?.excludedCoordinators || [],
+          disableLegacyPerCandidateCredits: revenueSummary?.settings?.disableLegacyPerCandidateCredits ?? true
         })
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to settle payout');
-      setWalletSuccess(data.message || 'Month-end payout settled successfully!');
-      await fetchWalletData();
-      await fetchMonthlyTargetProgress();
+      if (!res.ok) throw new Error(data.error || 'Failed to update revenue incentive slabs');
+      setIsSlabEditModalOpen(false);
+      setWalletSuccess('Revenue target & incentive slabs updated!');
+      await fetchRevenueProgress(selectedMonthKey || undefined);
     } catch (err: any) {
-      setWalletError(err.message || 'Error settling monthly payout');
+      setSlabModalError(err.message || 'Error updating slab settings');
     } finally {
-      setIsSettlingTargetPayout(false);
+      setSavingSlabSettings(false);
+    }
+  };
+
+  const handleConfirmSettleRevenue = async () => {
+    if (!revenueSummary || !confirmSettleTarget) return;
+    setIsSettlingRevenue(true);
+    setWalletError(null);
+    try {
+      const res = await fetch('/api/revenue-incentive-settle', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-role': currentUser?.role || 'agent',
+          'x-agent-id': currentUser?.username || ''
+        },
+        body: JSON.stringify({
+          monthKey: revenueSummary.monthKey,
+          username: confirmSettleTarget.mode === 'single' ? confirmSettleTarget.username : undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to settle slab incentive');
+      setConfirmSettleTarget(null);
+      setWalletSuccess(data.message || 'Month incentive settled into coordinator wallet!');
+      await fetchWalletData();
+      await fetchRevenueProgress(revenueSummary.monthKey);
+    } catch (err: any) {
+      setWalletError(err.message || 'Error settling monthly incentive');
+    } finally {
+      setIsSettlingRevenue(false);
     }
   };
 
@@ -302,7 +395,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
       setWalletSuccess(`Successfully verified and reconciled coordinator incentive wallets! (${data.count} coordinator ledgers synchronized with zero data loss)`);
       await fetchWalletData();
       await fetchSafetyStatus();
-      await fetchMonthlyTargetProgress();
+      await fetchRevenueProgress(selectedMonthKey || undefined);
     } catch (err: any) {
       setWalletError(err.message || 'Error reconciling wallets');
     } finally {
@@ -346,9 +439,9 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
     if (subTab === 'wallet') {
       fetchWalletData();
       fetchSafetyStatus();
-      fetchMonthlyTargetProgress();
+      fetchRevenueProgress();
     }
-  }, [subTab, fetchWalletData, fetchSafetyStatus, fetchMonthlyTargetProgress]);
+  }, [subTab, fetchWalletData, fetchSafetyStatus, fetchRevenueProgress]);
 
   // When activeWalletUsername changes and wallets are already loaded, update selectedWallet
   const handleSelectWalletUser = (username: string) => {
@@ -851,23 +944,23 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
   return (
     <div id="active-jobs-container" className="space-y-8 animate-fade-in pb-16">
       
-      {/* Top Header Card */}
-      <div className="bg-radial from-slate-900 to-slate-950 text-slate-100 rounded-3xl py-4.5 px-6 sm:px-8 shadow-xl relative overflow-hidden border border-slate-750">
-        <div className="absolute top-0 right-0 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none" />
-        <div className="absolute bottom-0 left-0 w-80 h-80 bg-indigo-500/5 rounded-full blur-3xl -ml-20 -mb-20 pointer-events-none" />
-        
-        <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-4 z-10">
-          <div className="space-y-1.5">
-            <div className="inline-flex items-center gap-2 px-2.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-bold uppercase tracking-wider rounded-full">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              {subTab === 'wallet' ? 'Live Compensation Ledger' : 'Live Demand Requirement Hub'}
-            </div>
-            <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight font-sans">
-              {subTab === 'wallet' ? 'Incentive Wallet' : 'Overseas Vacancy Tracker'}
-            </h1>
-          </div>
+      {/* Top Header Card (Active Jobs view only) */}
+      {subTab === 'jobs' && (
+        <div className="bg-radial from-slate-900 to-slate-950 text-slate-100 rounded-3xl py-4.5 px-6 sm:px-8 shadow-xl relative overflow-hidden border border-slate-750">
+          <div className="absolute top-0 right-0 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none" />
+          <div className="absolute bottom-0 left-0 w-80 h-80 bg-indigo-500/5 rounded-full blur-3xl -ml-20 -mb-20 pointer-events-none" />
           
-          {subTab === 'jobs' && (
+          <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-4 z-10">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-2 px-2.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-bold uppercase tracking-wider rounded-full">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                Live Demand Requirement Hub
+              </div>
+              <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight font-sans">
+                Overseas Vacancy Tracker
+              </h1>
+            </div>
+            
             <button 
               id="add-vacancy-btn"
               type="button"
@@ -877,9 +970,9 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
               <Plus className="w-4 h-4" />
               Add Active Job
             </button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Premium Sub-Tab Navigation Bar */}
       {!view && (
@@ -1276,261 +1369,867 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
     {subTab === 'wallet' && (
       <div className="space-y-6 text-left animate-fade-in">
         
-        {/* MONTHLY TARGET ACHIEVEMENT HUB (Coord Bishwo & Priya) */}
-        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/50 border border-slate-750 p-6 shadow-2xl space-y-6">
-          {/* Ambient background glow */}
-          <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20" />
-          <div className="absolute bottom-0 left-0 w-80 h-80 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20" />
+        {/* MONTHLY REVENUE TARGET & CGP OPERATIONS AUTO-SYNC HUB */}
+        {(() => {
+          const isAdminUser = currentUser?.role === 'admin';
+          const normalizeCoordClient = (name?: string) => {
+            const clean = String(name || '').trim().toLowerCase();
+            if (clean === 'eden' || clean === 'edenla') return 'edenla';
+            if (clean === 'sachin' || clean === 'sachinsaha') return 'sachinsaha';
+            if (clean === 'bishwo' || clean.includes('bishwo')) return 'bishwo';
+            return clean;
+          };
+          const coordDisplayOrder = ['maryada', 'joyce', 'sarina', 'priya', 'edenla', 'shreya', 'bishwo'];
+          const coords = (revenueSummary?.coordinators || []).slice().sort((a, b) => {
+            const idxA = coordDisplayOrder.indexOf(normalizeCoordClient(a.username));
+            const idxB = coordDisplayOrder.indexOf(normalizeCoordClient(b.username));
+            const rankA = idxA === -1 ? Number.MAX_SAFE_INTEGER : idxA;
+            const rankB = idxB === -1 ? Number.MAX_SAFE_INTEGER : idxB;
+            if (rankA !== rankB) return rankA - rankB;
+            return a.displayName.localeCompare(b.displayName);
+          });
+          const myNormCoord = normalizeCoordClient(currentUser?.username);
+          const displayedCoord: CoordinatorRevenueProgress | null = isAdminUser
+            ? (coords.find(c => c.username === selectedOpsCoordUsername) || coords[0] || null)
+            : (coords.find(c => normalizeCoordClient(c.username) === myNormCoord) || null);
+          const totalUnsettledAll = coords.reduce(
+            (sum, c) => sum + Math.max(0, (c.earnedIncentiveAmount || 0) - (c.settledAmount || 0)),
+            0
+          );
+          const sortedSlabs = (displayedCoord?.slabs || revenueSummary?.settings?.slabs || [])
+            .slice()
+            .sort((a, b) => a.minAmount - b.minAmount);
+          const activeOpsRows = displayedCoord
+            ? (opsViewMode === 'paid' ? displayedCoord.paidEntries : displayedCoord.pendingPipelineEntries)
+            : [];
 
-          {/* Top Row: Header & Live Target Status */}
-          <div className="relative flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-amber-500/20 via-indigo-500/20 to-emerald-500/20 border border-indigo-500/30 text-amber-300 flex items-center justify-center shrink-0 shadow-lg">
-                <Trophy className="w-6 h-6 text-amber-400" />
+          const coordBreakdownSection = coords.length > 0 ? (
+            <div className="space-y-3 pt-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs sm:text-sm text-slate-100 font-black uppercase tracking-wider">
+                <span>Coordinator Performance Breakdown · {revenueSummary?.monthLabel}</span>
+                <span className="text-xs font-semibold normal-case tracking-normal text-slate-300">
+                  {isAdminUser ? 'Select a coordinator to inspect receipts' : 'Team overview'}
+                </span>
               </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[10px] font-black uppercase tracking-widest text-indigo-400 font-mono flex items-center gap-1.5">
-                    <Target className="w-3.5 h-3.5 text-indigo-400" /> Monthly Won Milestone
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[9px] font-black uppercase tracking-wider">
-                    {monthlyProgress?.monthLabel || 'Current Month'}
-                  </span>
-                  {monthlyProgress?.isSettledForMonth && (
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase tracking-wider flex items-center gap-1">
-                      <CheckCircle className="w-2.5 h-2.5 text-emerald-400" /> Month Settled
-                    </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                {coords.map((c) => {
+                  const isSelected = displayedCoord?.username === c.username;
+                  const unsettled = Math.max(0, (c.earnedIncentiveAmount || 0) - (c.settledAmount || 0));
+                  const badge = getCoordRoleBadge(c.username);
+                  const isTargetMet = c.pendingToTargetAmount === 0;
+                  const cardInner = (
+                    <>
+                      {/* Row 1: Name, Role, Achievement % */}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span className="text-sm sm:text-base font-black uppercase tracking-wide text-white truncate">
+                            {c.displayName}
+                          </span>
+                          {badge && (
+                            <span className={`px-1.5 py-0.5 text-[10px] font-black uppercase rounded ${badge.color}`}>
+                              {badge.label}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-md font-mono text-xs font-black shrink-0 ${
+                            c.activeSlab
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : c.progressPercent > 0
+                                ? 'bg-indigo-500/25 text-indigo-200'
+                                : 'bg-slate-800/90 text-slate-200'
+                          }`}
+                        >
+                          {c.progressPercent}%{c.activeSlab ? ` · ${c.activeSlab.percent}% Slab` : ''}
+                        </span>
+                      </div>
+
+                      {/* Row 2: Flat Pending Balance + Collected & Target */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-xs font-black uppercase tracking-wider text-slate-200">
+                            Pending
+                          </span>
+                          <span
+                            className={`text-xl sm:text-2xl font-black font-mono tracking-tight ${
+                              isTargetMet ? 'text-emerald-300' : 'text-amber-300'
+                            }`}
+                          >
+                            ₹{c.pendingToTargetAmount.toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1.5 text-xs font-extrabold font-mono">
+                          <span className="text-emerald-300">
+                            Coll: ₹{c.achievedAmount.toLocaleString()}
+                          </span>
+                          <span className="text-slate-100">
+                            Target: ₹{c.monthlyTargetAmount.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Row 3: Flat Progress Bar */}
+                      <div className="h-4.5 w-full rounded-lg bg-slate-900/95 p-0.5 overflow-hidden flex items-center">
+                        {c.achievedAmount > 0 ? (
+                          <div
+                            className={`h-full rounded-md transition-all duration-500 flex items-center justify-center px-1.5 ${
+                              c.activeSlab
+                                ? 'bg-gradient-to-r from-emerald-500 to-teal-300 text-slate-950'
+                                : 'bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-400 text-white'
+                            }`}
+                            style={{ width: `${Math.min(100, c.progressPercent)}%`, minWidth: '40px' }}
+                          >
+                            <span className="text-[11px] font-black font-mono whitespace-nowrap">
+                              {c.progressPercent}%
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="px-2 text-[11px] font-black font-mono text-slate-300">
+                            0%
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Row 4: Flat Earned & Next Slab Footer */}
+                      <div className="flex items-center justify-between gap-1.5 text-xs font-bold">
+                        <span className="text-slate-200">
+                          Earned:{' '}
+                          <strong className={`text-sm font-black font-mono ${c.earnedIncentiveAmount > 0 ? 'text-emerald-300' : 'text-white'}`}>
+                            ₹{c.earnedIncentiveAmount.toLocaleString()}
+                          </strong>
+                          {unsettled > 0 && <span className="ml-1 text-amber-300 font-black">(Due)</span>}
+                          {c.isSettledForMonth && unsettled === 0 && c.earnedIncentiveAmount > 0 && (
+                            <span className="ml-1 text-emerald-300 font-black">(Credited)</span>
+                          )}
+                        </span>
+                        <span className="text-slate-200 font-mono text-[11px]">
+                          {c.activeSlab
+                            ? c.activeSlab.label
+                            : c.nextSlab
+                              ? `Next: ${(c.nextSlab.minAmount / 100000).toFixed(c.nextSlab.minAmount % 100000 === 0 ? 0 : 1)}L (${c.nextSlab.percent}%)`
+                              : 'Active'}
+                        </span>
+                      </div>
+                    </>
+                  );
+
+                  if (isAdminUser) {
+                    return (
+                      <button
+                        key={c.username}
+                        type="button"
+                        onClick={() => {
+                          setSelectedOpsCoordUsername(c.username);
+                          const matchingWallet = wallets.find(w => w.username.toLowerCase() === c.username.toLowerCase());
+                          if (matchingWallet) {
+                            setActiveWalletUsername(matchingWallet.username);
+                            setSelectedWallet(matchingWallet);
+                          }
+                        }}
+                        className={`p-4 rounded-xl border text-left transition-all cursor-pointer space-y-2.5 ${
+                          isSelected
+                            ? 'bg-indigo-950/45 border-indigo-400/80 ring-1 ring-indigo-400/40 shadow-lg shadow-indigo-500/10'
+                            : 'bg-slate-950/55 border-slate-800/60 hover:border-slate-600/80 hover:bg-slate-900/75'
+                        }`}
+                      >
+                        {cardInner}
+                      </button>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={c.username}
+                      className={`p-4 rounded-xl border text-left cursor-default space-y-2.5 ${
+                        isSelected
+                          ? 'bg-indigo-950/45 border-indigo-400/80 ring-1 ring-indigo-400/40 shadow-lg shadow-indigo-500/10'
+                          : 'bg-slate-950/55 border-slate-800/60'
+                      }`}
+                    >
+                      {cardInner}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null;
+
+          return (
+            <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/50 border border-slate-750 p-6 shadow-2xl space-y-6">
+              <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20" />
+              <div className="absolute bottom-0 left-0 w-80 h-80 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20" />
+
+              {/* Header Row */}
+              <div className="relative flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500/20 via-indigo-500/20 to-amber-500/20 border border-indigo-500/30 text-amber-300 flex items-center justify-center shrink-0 shadow-lg">
+                    <Trophy className="w-6 h-6 text-amber-400" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-indigo-400 font-mono flex items-center gap-1.5">
+                        <Target className="w-3.5 h-3.5 text-indigo-400" /> Revenue Slab Incentive
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[9px] font-black uppercase tracking-wider">
+                        {revenueSummary?.monthLabel || 'Loading Month...'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full border text-[9px] font-black uppercase tracking-wider flex items-center gap-1 ${
+                          revenueSummary?.opsSyncStatus === 'live'
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                        title={revenueSummary?.lastOpsSyncedAt ? `Last synced from CGP Operations: ${new Date(revenueSummary.lastOpsSyncedAt).toLocaleString()}` : 'CGP Operations Auto-Sync'}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${revenueSummary?.opsSyncStatus === 'live' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                        {revenueSummary?.opsSyncStatus === 'live' ? 'CGP Ops Live' : 'CGP Ops Synced'}
+                        {revenueSummary?.opsCandidateCount ? ` • ${revenueSummary.opsCandidateCount} files` : ''}
+                      </span>
+                    </div>
+                    <h3 className="text-lg sm:text-xl font-black text-slate-100 uppercase tracking-tight mt-0.5">
+                      {isAdminUser ? 'Monthly Collection Targets & Slab Incentive Hub' : 'My Monthly Revenue Target & Incentive Progress'}
+                    </h3>
+                  </div>
+                </div>
+
+                {/* Right Action Controls */}
+                <div className="flex items-center gap-2 flex-wrap self-end lg:self-auto">
+                  {/* Month Picker */}
+                  <div className="flex items-center gap-1.5 bg-slate-950/80 border border-slate-750 rounded-xl px-2.5 py-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-indigo-400" />
+                    <select
+                      value={selectedMonthKey || revenueSummary?.monthKey || ''}
+                      onChange={(e) => {
+                        const m = e.target.value;
+                        setSelectedMonthKey(m);
+                        setConfirmSettleTarget(null);
+                        fetchRevenueProgress(m, false);
+                      }}
+                      className="bg-transparent text-xs font-black text-slate-200 focus:outline-none cursor-pointer"
+                      aria-label="Select Incentive Month"
+                    >
+                      {(revenueSummary?.availableMonths || []).map((m) => (
+                        <option key={m} value={m} className="bg-slate-900 text-slate-200">
+                          {formatMonthDropdownLabel(m)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Manual Operations Sync */}
+                  <button
+                    type="button"
+                    onClick={() => fetchRevenueProgress(selectedMonthKey || undefined, true)}
+                    disabled={syncingOpsNow || loadingRevenueSummary}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-750 text-slate-200 border border-slate-700 font-black text-[11px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                    title="Fetch latest installment receipts directly from CGP Operations"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${syncingOpsNow ? 'animate-spin' : ''}`} />
+                    <span>{syncingOpsNow ? 'Syncing...' : 'Sync Ops'}</span>
+                  </button>
+
+                  {isAdminUser && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSlabModalError(null);
+                          setIsSlabEditModalOpen(true);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-750 text-slate-200 border border-slate-700 font-black text-[11px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5"
+                        title="Configure Monthly Target & Percentage Slabs"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>Edit Slabs</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmSettleTarget({
+                            mode: 'all',
+                            amount: totalUnsettledAll
+                          })
+                        }
+                        disabled={isSettlingRevenue || totalUnsettledAll <= 0}
+                        className={`px-3 py-1.5 rounded-xl font-black text-[11px] uppercase tracking-wider transition flex items-center gap-1.5 ${
+                          totalUnsettledAll > 0
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-md cursor-pointer'
+                            : 'bg-slate-800/70 text-slate-400 border border-slate-750 cursor-default'
+                        }`}
+                        title={
+                          totalUnsettledAll > 0
+                            ? `Credit pending INR ${totalUnsettledAll.toLocaleString()} across eligible coordinators`
+                            : 'No pending unsettled slab incentives for this month'
+                        }
+                      >
+                        {isSettlingRevenue ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Coins className="w-3.5 h-3.5" />
+                        )}
+                        <span>{totalUnsettledAll > 0 ? `Settle Eligible (₹${totalUnsettledAll.toLocaleString()})` : 'All Settled'}</span>
+                      </button>
+                    </>
                   )}
                 </div>
-                <h3 className="text-base font-black text-slate-100 uppercase tracking-tight mt-0.5">
-                  Agency Monthly Target & Executive Incentive
-                </h3>
-                <p className="text-xs text-slate-400 font-medium">
-                  Exclusive milestone rewards for Coord <strong className="text-slate-200">Bishwo (BDM)</strong> & <strong className="text-slate-200">Priya (Manager)</strong>.
-                </p>
               </div>
-            </div>
 
-            {/* Target Status Badge & Quick Actions */}
-            <div className="flex items-center gap-2 flex-wrap self-end md:self-auto">
-              {monthlyProgress?.isTargetAchieved ? (
-                <div className="px-3.5 py-1.5 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 flex items-center gap-2 shadow-sm">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                  <span className="text-xs font-black uppercase tracking-wider">🎯 Target Achieved ({monthlyProgress?.wonCount} Won)</span>
+              {/* Inline Confirmation Banner for Settlement (replaces window.confirm) */}
+              {confirmSettleTarget && isAdminUser && (
+                <div className="relative rounded-2xl bg-emerald-950/60 border border-emerald-500/40 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-black uppercase text-emerald-300 tracking-wider">
+                      Confirm Wallet Credit • {revenueSummary?.monthLabel}
+                    </p>
+                    <p className="text-xs text-slate-200">
+                      {confirmSettleTarget.mode === 'single'
+                        ? `Credit INR ${confirmSettleTarget.amount.toLocaleString()} earned slab incentive to ${confirmSettleTarget.displayName}'s wallet?`
+                        : `Credit INR ${confirmSettleTarget.amount.toLocaleString()} total unsettled slab incentives across eligible coordinators?`}{' '}
+                      Existing wallet balances will only increase by this delta.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSettleTarget(null)}
+                      disabled={isSettlingRevenue}
+                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmSettleRevenue}
+                      disabled={isSettlingRevenue}
+                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {isSettlingRevenue && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Confirm Credit</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Agency-wide Collection Progress Bar & Bottom Summary (Admin only) */}
+              {isAdminUser && revenueSummary && (() => {
+                const targetTotal = Math.max(1, revenueSummary.totals.targetAmount || 1);
+                const collectedPct = Math.min(100, Math.round((revenueSummary.totals.achievedAmount / targetTotal) * 100));
+
+                return (
+                  <div className="bg-slate-950/55 rounded-2xl p-4 sm:p-5 space-y-3.5">
+                    {/* Progress Bar Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span className="text-sm font-black uppercase tracking-wider text-slate-100">
+                          {revenueSummary.monthLabel} Agency Collection Progress
+                        </span>
+                      </div>
+                      <span className="text-xs sm:text-sm font-black font-mono text-slate-200">
+                        <span className="text-emerald-300">{collectedPct}% Collected</span>
+                        <span className="text-slate-500 mx-1.5">·</span>
+                        <span className="text-slate-200">Combined Target: ₹{revenueSummary.totals.targetAmount.toLocaleString()}</span>
+                      </span>
+                    </div>
+
+                    {/* Progress Track (Flat, Collected only, percentage visible inside) */}
+                    <div
+                      className="relative h-8 w-full rounded-xl bg-slate-900 border border-slate-700/80 p-1 overflow-hidden flex items-center"
+                      role="progressbar"
+                      aria-valuenow={collectedPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="Agency monthly collection progress"
+                    >
+                      {revenueSummary.totals.achievedAmount > 0 ? (
+                        <div
+                          className="h-full rounded-lg bg-gradient-to-r from-emerald-500 via-emerald-400 to-teal-300 transition-all duration-700 ease-out flex items-center justify-center px-2.5 shadow-md shadow-emerald-500/20"
+                          style={{ width: `${collectedPct}%`, minWidth: '46px' }}
+                        >
+                          <span className="text-xs font-black font-mono text-slate-950 whitespace-nowrap">
+                            {collectedPct}%
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="px-3 text-xs font-black font-mono text-slate-300">
+                          0%
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Bottom Details: Flat container with ONE subtle vertical divider between the 2 stats */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 bg-slate-900/55 rounded-xl sm:divide-x sm:divide-slate-800/80">
+                      <div className="flex items-center justify-between gap-3 px-4 py-3">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" />
+                            <span className="text-xs sm:text-sm font-black text-slate-100 uppercase tracking-wider">
+                              MONTH COLLECTED (ALL)
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-slate-300 pl-4.5">
+                            Paid receipts in {revenueSummary.monthLabel}
+                          </p>
+                        </div>
+                        <p className="text-xl sm:text-2xl font-black text-emerald-300 font-mono tracking-tight shrink-0">
+                          ₹{revenueSummary.totals.achievedAmount.toLocaleString()}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 px-4 py-3">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-sky-400 shrink-0" />
+                            <span className="text-xs sm:text-sm font-black text-slate-100 uppercase tracking-wider">
+                              SCHEDULED PIPELINE
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-slate-300 pl-4.5">
+                            Pending installments for {revenueSummary.monthLabel}
+                          </p>
+                        </div>
+                        <p className="text-xl sm:text-2xl font-black text-sky-300 font-mono tracking-tight shrink-0">
+                          ₹{revenueSummary.totals.scheduledPendingAmount.toLocaleString()}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Admin shows Breakdown Overview first, then Focused Coordinator Details */}
+              {isAdminUser && coordBreakdownSection}
+
+              {/* Focused Coordinator Progress & CGP Operations Installments */}
+              {loadingRevenueSummary && !revenueSummary ? (
+                <div className="flex items-center justify-center py-10 gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
+                  <span>Fetching installment receipts from CGP Operations...</span>
+                </div>
+              ) : displayedCoord ? (
+                <div className="bg-slate-950/55 border border-slate-800/60 rounded-2xl p-5 sm:p-6 space-y-5">
+                  <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-baseline gap-3.5 flex-wrap">
+                        <span className="text-xl sm:text-2xl font-black uppercase tracking-wide text-emerald-400">
+                          {displayedCoord.displayName}
+                        </span>
+                        <h4 className="text-sm sm:text-base font-black uppercase tracking-tight text-slate-100">
+                          {revenueSummary?.monthLabel} Target Tracker
+                        </h4>
+                        {displayedCoord.activeSlab && (
+                          <span className="px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-black uppercase">
+                            🎯 {displayedCoord.activeSlab.label} Unlocked ({displayedCoord.activeSlab.percent}%)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm sm:text-base font-semibold text-slate-200 mt-1.5">
+                        {displayedCoord.nextSlab ? (
+                          <>
+                            <span className="text-amber-300 font-black font-mono">
+                              ₹{displayedCoord.nextSlab.amountRemaining.toLocaleString()}
+                            </span>{' '}
+                            more paid collection needed in {revenueSummary?.monthLabel} to reach{' '}
+                            <span className="text-white font-bold">
+                              {displayedCoord.nextSlab.label} ({displayedCoord.nextSlab.percent}%)
+                            </span>
+                            .
+                          </>
+                        ) : (
+                          'Highest configured revenue milestone achieved for this month!'
+                        )}
+                      </p>
+                    </div>
+
+                    {isAdminUser && Math.max(0, displayedCoord.earnedIncentiveAmount - displayedCoord.settledAmount) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmSettleTarget({
+                            mode: 'single',
+                            username: displayedCoord.username,
+                            displayName: displayedCoord.displayName,
+                            amount: Math.max(0, displayedCoord.earnedIncentiveAmount - displayedCoord.settledAmount)
+                          })
+                        }
+                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                      >
+                        <Coins className="w-4 h-4" />
+                        <span>
+                          Credit ₹{Math.max(0, displayedCoord.earnedIncentiveAmount - displayedCoord.settledAmount).toLocaleString()} to Wallet
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* 4 Key Metrics for Displayed Coordinator (Larger Crisp Fonts) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                    <div className="bg-slate-900/65 rounded-xl p-4 space-y-1">
+                      <span className="text-xs font-black text-slate-200 uppercase tracking-wider font-mono block">
+                        ACHIEVED ({revenueSummary?.monthLabel})
+                      </span>
+                      <p className="text-2xl sm:text-3xl font-black text-emerald-400 font-mono tracking-tight">
+                        ₹{displayedCoord.achievedAmount.toLocaleString()}
+                      </p>
+                      <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                        {displayedCoord.paidEntries.length} paid installment(s)
+                      </p>
+                    </div>
+
+                    <div className="bg-slate-900/65 rounded-xl p-4 space-y-1">
+                      <span className="text-xs font-black text-slate-200 uppercase tracking-wider font-mono block">
+                        PENDING TO TARGET
+                      </span>
+                      <p className="text-2xl sm:text-3xl font-black text-amber-300 font-mono tracking-tight">
+                        ₹{displayedCoord.pendingToTargetAmount.toLocaleString()}
+                      </p>
+                      <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                        Target: ₹{displayedCoord.monthlyTargetAmount.toLocaleString()}
+                      </p>
+                    </div>
+
+                    <div className="bg-slate-900/65 rounded-xl p-4 space-y-1">
+                      <span className="text-xs font-black text-slate-200 uppercase tracking-wider font-mono block">
+                        EARNED INCENTIVE
+                      </span>
+                      <p className="text-2xl sm:text-3xl font-black text-indigo-300 font-mono tracking-tight">
+                        ₹{displayedCoord.earnedIncentiveAmount.toLocaleString()}
+                      </p>
+                      <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                        {displayedCoord.settledAmount > 0
+                          ? `Credited: ₹${displayedCoord.settledAmount.toLocaleString()}`
+                          : displayedCoord.activeSlab
+                            ? `${displayedCoord.activeSlab.percent}% active rate`
+                            : 'Unlocks at first slab'}
+                      </p>
+                    </div>
+
+                    <div className="bg-slate-900/65 rounded-xl p-4 space-y-1">
+                      <span className="text-xs font-black text-slate-200 uppercase tracking-wider font-mono block">
+                        MONTH PIPELINE (DUE)
+                      </span>
+                      <p className="text-2xl sm:text-3xl font-black text-slate-100 font-mono tracking-tight">
+                        ₹{displayedCoord.scheduledPendingAmount.toLocaleString()}
+                      </p>
+                      <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                        {displayedCoord.pendingPipelineEntries.length} pending installment(s)
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Visual Multi-Slab Milestone Bracket Progress Bar */}
+                  {(() => {
+                    const highestSlabAmt = sortedSlabs.length > 0 ? sortedSlabs[sortedSlabs.length - 1].minAmount : 0;
+                    const scaleMax = Math.max(
+                      displayedCoord.monthlyTargetAmount || 300000,
+                      highestSlabAmt,
+                      displayedCoord.achievedAmount || 0,
+                      1
+                    );
+                    const paceFillPct = Math.min(100, Math.round((displayedCoord.achievedAmount / scaleMax) * 100));
+
+                    return (
+                      <div className="space-y-3 pt-1">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 font-mono font-bold">
+                          <span className="text-sm sm:text-base font-black text-slate-100 flex items-center gap-2 font-sans">
+                            <Flame className="w-4 h-4 text-amber-400 shrink-0" />
+                            <span>Target Pace vs Configured Slabs</span>
+                          </span>
+                          <span className="text-sm sm:text-base text-slate-200">
+                            <strong className="text-emerald-300 font-black">₹{displayedCoord.achievedAmount.toLocaleString()}</strong>
+                            <span className="text-slate-400"> / ₹{displayedCoord.monthlyTargetAmount.toLocaleString()}</span>
+                            <span className="ml-2 text-indigo-300 font-black">({displayedCoord.progressPercent}%)</span>
+                          </span>
+                        </div>
+
+                        {/* Track + Milestone Break Lines */}
+                        <div className="relative pt-1 pb-2">
+                          <div className="relative h-8 w-full rounded-xl bg-slate-900 border border-slate-700/80 p-1 flex items-center">
+                            {displayedCoord.achievedAmount > 0 ? (
+                              <div
+                                className={`h-full rounded-lg transition-all duration-700 ease-out flex items-center justify-center px-2.5 text-xs font-black font-mono shadow-md ${
+                                  displayedCoord.activeSlab
+                                    ? 'bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-400 text-slate-950'
+                                    : 'bg-gradient-to-r from-indigo-500 via-violet-500 to-amber-400 text-white'
+                                }`}
+                                style={{ width: `${paceFillPct}%`, minWidth: '46px' }}
+                              >
+                                <span className="whitespace-nowrap drop-shadow-xs">
+                                  {displayedCoord.progressPercent}%
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="px-3 text-xs font-black font-mono text-slate-300">
+                                0%
+                              </span>
+                            )}
+
+                            {/* Milestone Break Lines across Track */}
+                            {sortedSlabs.map((slab) => {
+                              const markerPct = Math.min(99.5, Math.max(2, (slab.minAmount / scaleMax) * 100));
+                              const hit = displayedCoord.achievedAmount >= slab.minAmount;
+                              return (
+                                <div
+                                  key={slab.id}
+                                  className={`absolute -top-0.5 -bottom-2 w-[2px] z-10 pointer-events-none ${
+                                    hit ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]' : 'bg-amber-300/85'
+                                  }`}
+                                  style={{ left: `${markerPct}%` }}
+                                  title={`${slab.label}: ₹${slab.minAmount.toLocaleString()} (${slab.percent}%)`}
+                                />
+                              );
+                            })}
+                          </div>
+
+                          {/* Milestone Break Tick Labels Aligned Directly Under Break Lines (Desktop/Tablet) */}
+                          {sortedSlabs.length > 0 && (
+                            <div className="hidden md:block relative h-6 mt-1.5">
+                              {sortedSlabs.map((slab) => {
+                                const markerPct = Math.min(99.5, Math.max(2, (slab.minAmount / scaleMax) * 100));
+                                const hit = displayedCoord.achievedAmount >= slab.minAmount;
+                                const lacVal = (slab.minAmount / 100000).toFixed(slab.minAmount % 100000 === 0 ? 0 : 1);
+                                const alignClass =
+                                  markerPct >= 90
+                                    ? '-translate-x-full'
+                                    : markerPct <= 8
+                                      ? 'translate-x-0'
+                                      : '-translate-x-1/2';
+
+                                return (
+                                  <div
+                                    key={`${slab.id}_tick`}
+                                    className={`absolute top-0 ${alignClass} text-xs font-black font-mono whitespace-nowrap ${
+                                      hit ? 'text-emerald-300' : 'text-amber-200'
+                                    }`}
+                                    style={{ left: `${markerPct}%` }}
+                                  >
+                                    ₹{lacVal}L ({slab.percent}%)
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Milestone Bracket Cards Below the Break Lines (Clear, Large, Supports 7-8+ Slabs) */}
+                        <div className="space-y-2">
+                          <span className="text-xs font-black uppercase tracking-wider text-slate-200 block">
+                            Configured Milestone Slabs ({sortedSlabs.length})
+                          </span>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-nowrap gap-2">
+                            {sortedSlabs.map((s) => {
+                              const hit = displayedCoord.achievedAmount >= s.minAmount;
+                              const milestonePayout = Math.round((s.minAmount * s.percent) / 100);
+                              return (
+                                <div
+                                  key={s.id}
+                                  title={`${s.label}: ₹${s.minAmount.toLocaleString()} → ${s.percent}% (₹${milestonePayout.toLocaleString()})`}
+                                  className={`min-w-0 md:flex-1 overflow-hidden px-2.5 py-2 rounded-xl flex flex-col gap-0.5 ${
+                                    hit
+                                      ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
+                                      : 'bg-slate-900/75 border border-slate-800/80 text-slate-200'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                    <span className={`min-w-0 truncate text-xs font-black ${hit ? 'text-emerald-300' : 'text-white'}`}>
+                                      {hit ? '✓ ' : ''}
+                                      {s.label}
+                                    </span>
+                                    <span className={`shrink-0 text-xs font-black font-mono ${hit ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                      {s.percent}%
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1 flex-wrap text-[11px] xl:text-xs font-extrabold font-mono text-slate-200 leading-tight">
+                                    <span>₹{s.minAmount.toLocaleString()}</span>
+                                    <span>→</span>
+                                    <span className={hit ? 'text-emerald-300' : 'text-indigo-300'}>
+                                      ₹{milestonePayout.toLocaleString()}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Step-by-Step Candidate Installments Table from CGP Operations (Expandable) */}
+                  <div className="space-y-3 pt-3 border-t border-slate-800/70">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsOpsEntriesExpanded(prev => !prev)}
+                        aria-expanded={isOpsEntriesExpanded}
+                        className="w-full flex flex-wrap items-center justify-between gap-3 py-1 text-left group cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Receipt className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span className="text-xs font-black uppercase tracking-wider text-slate-200 group-hover:text-white transition">
+                            CGP Operations Candidate Payment Entries ({revenueSummary?.monthLabel})
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs font-bold font-mono text-slate-300">
+                            <span className="text-emerald-400">{displayedCoord.paidEntries.length} Paid</span>
+                            <span className="mx-1.5 text-slate-600">·</span>
+                            <span className="text-amber-300">{displayedCoord.pendingPipelineEntries.length} Pending</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 group-hover:border-indigo-500/50 text-[11px] font-black uppercase tracking-wider text-slate-200 transition">
+                            <span>{isOpsEntriesExpanded ? 'Hide' : 'View'}</span>
+                            {isOpsEntriesExpanded ? (
+                              <ChevronUp className="w-4 h-4 text-indigo-300" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4 text-indigo-300" />
+                            )}
+                          </span>
+                        </div>
+                      </button>
+                    </div>
+
+                    {isOpsEntriesExpanded && (
+                      <div className="space-y-3 pt-1">
+                        <div className="flex items-center justify-end">
+                          <div className="inline-flex bg-slate-900 border border-slate-800 rounded-xl p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setOpsViewMode('paid')}
+                              className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase transition cursor-pointer ${
+                                opsViewMode === 'paid'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              Paid Receipts ({displayedCoord.paidEntries.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOpsViewMode('pending')}
+                              className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase transition cursor-pointer ${
+                                opsViewMode === 'pending'
+                                  ? 'bg-amber-600 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              Pending Pipeline ({displayedCoord.pendingPipelineEntries.length})
+                            </button>
+                          </div>
+                        </div>
+
+                        {activeOpsRows.length === 0 ? (
+                          <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-xs text-slate-500 font-semibold">
+                            {opsViewMode === 'paid'
+                              ? `No paid candidate installments recorded in CGP Operations for ${displayedCoord.displayName} in ${revenueSummary?.monthLabel}.`
+                              : `No scheduled pending installments due in ${revenueSummary?.monthLabel} for ${displayedCoord.displayName}.`}
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto max-h-72 overflow-y-auto rounded-xl border border-slate-800 bg-slate-900/50">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead className="sticky top-0 bg-slate-900 border-b border-slate-800 text-[10px] font-black uppercase text-slate-400 font-mono">
+                                <tr>
+                                  <th className="py-2.5 px-3">{opsViewMode === 'paid' ? 'Paid Date' : 'Target Month'}</th>
+                                  <th className="py-2.5 px-3">Candidate</th>
+                                  <th className="py-2.5 px-3">Country / Role</th>
+                                  <th className="py-2.5 px-3">Installment Stage</th>
+                                  <th className="py-2.5 px-3">Mode / Receipt</th>
+                                  <th className="py-2.5 px-3 text-right">Amount</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/70">
+                                {activeOpsRows.map((entry) => (
+                                  <tr key={entry.id} className="hover:bg-slate-850/40 transition">
+                                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                                      {opsViewMode === 'paid' ? entry.paidDate || entry.monthKey : entry.targetMonth}
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <p className="font-bold text-slate-100">{entry.candidateName}</p>
+                                      <p className="text-[10px] font-mono text-slate-500">
+                                        {entry.enrollNo || '—'} {entry.totalSellingFee ? `• Fee ₹${entry.totalSellingFee.toLocaleString()}` : ''}
+                                      </p>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-slate-300">
+                                      <p className="font-semibold">{entry.designationCountry || '—'}</p>
+                                      <p className="text-[10px] text-slate-500">{entry.jobRole || ''}</p>
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200">
+                                        {entry.stageName}
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-[11px] text-slate-400 font-mono">
+                                      {entry.status === 'Paid'
+                                        ? `${entry.paymentMode || 'Paid'}${entry.receiptNumber ? ` • ${entry.receiptNumber}` : ''}`
+                                        : 'Scheduled Due'}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono font-black whitespace-nowrap">
+                                      <span className={entry.status === 'Paid' ? 'text-emerald-400' : 'text-amber-300'}>
+                                        ₹{entry.amount.toLocaleString()}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               ) : (
-                <div className="px-3.5 py-1.5 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-amber-400" />
-                  <span className="text-xs font-black uppercase tracking-wider">
-                    {monthlyProgress 
-                      ? `${monthlyProgress.wonCount} / ${monthlyProgress.targetWonCount} Won (${monthlyProgress.targetWonCount - monthlyProgress.wonCount} to 2x tier)` 
-                      : 'Tracking Progress...'}
-                  </span>
+                <div className="p-6 rounded-2xl bg-slate-950/60 border border-slate-800 text-center text-xs text-slate-400">
+                  No coordinator progress available for this selection.
                 </div>
               )}
 
-              {currentUser?.role === 'admin' && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setIsTargetEditModalOpen(true)}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-750 text-slate-200 border border-slate-700 font-black text-[11px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5"
-                    title="Edit Monthly Target Count & Winning Amounts"
-                  >
-                    <Edit3 className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Edit Target</span>
-                  </button>
+              {/* Coordinators see their own details at the top and read-only Breakdown Overview below */}
+              {!isAdminUser && coordBreakdownSection}
 
-                  <button
-                    type="button"
-                    onClick={handleSettleTargetPayout}
-                    disabled={isSettlingTargetPayout || monthlyProgress?.isSettledForMonth}
-                    className={`px-3 py-1.5 rounded-xl font-black text-[11px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5 ${
-                      monthlyProgress?.isSettledForMonth
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-default'
-                        : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-md'
-                    }`}
-                    title={monthlyProgress?.isSettledForMonth ? 'Payout already settled for this month' : 'Settle and credit month-end incentive to Bishwo and Priya'}
-                  >
-                    {isSettlingTargetPayout ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : monthlyProgress?.isSettledForMonth ? (
-                      <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Coins className="w-3.5 h-3.5" />
-                    )}
-                    <span>{monthlyProgress?.isSettledForMonth ? 'Month Settled' : 'Settle Payout'}</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Live Progress Bar Container */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs font-mono font-bold">
-              <span className="text-slate-400 flex items-center gap-1.5">
-                <Flame className="w-4 h-4 text-amber-400 animate-pulse" />
-                Live Target Achievement Pace
-              </span>
-              <span className="text-slate-200">
-                <strong className="text-emerald-400 font-extrabold text-sm">{monthlyProgress?.wonCount || 0}</strong>
-                <span className="text-slate-500"> / {monthlyProgress?.targetWonCount || 15} Won</span>
-                <span className="ml-2 text-indigo-400 font-black">({monthlyProgress?.progressPercent || 0}%)</span>
-              </span>
-            </div>
-
-            {/* The Track & Fill Bar */}
-            <div className="relative h-6 w-full rounded-2xl bg-slate-950/80 border border-slate-800 p-1 shadow-inner overflow-hidden flex items-center">
-              {/* Background Target Guideline */}
-              <div 
-                className="absolute top-0 bottom-0 border-r-2 border-dashed border-amber-400/60 z-10"
-                style={{ left: '100%' }}
-                title="Monthly Target Line"
-              />
-              
-              {/* Filled Bar */}
-              <div
-                className={`h-full rounded-xl transition-all duration-700 ease-out flex items-center justify-end pr-2 text-[10px] font-black font-mono text-white shadow-lg ${
-                  monthlyProgress?.isTargetAchieved
-                    ? 'bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-400 shadow-emerald-500/20'
-                    : 'bg-gradient-to-r from-indigo-600 via-purple-600 to-amber-500'
-                }`}
-                style={{ width: `${Math.max(4, Math.min(100, monthlyProgress?.progressPercent || 0))}%` }}
-              >
-                {monthlyProgress && monthlyProgress.progressPercent >= 12 && (
-                  <span className="drop-shadow-sm flex items-center gap-1">
-                    {monthlyProgress.isTargetAchieved ? '🏆 100%' : `${monthlyProgress.progressPercent}%`}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Target Tier Indicator Footnote */}
-            <div className="flex items-center justify-between text-[11px] text-slate-400 font-medium px-1">
-              <span>0 Won (Start of Month)</span>
-              <span className={monthlyProgress?.isTargetAchieved ? 'text-emerald-400 font-bold' : 'text-amber-400 font-semibold'}>
-                Target: {monthlyProgress?.targetWonCount || 15} Won • Tier 1 Rate: INR {monthlyProgress?.tier1Rate || 300}/candidate (INR {((monthlyProgress?.targetWonCount || 15) * (monthlyProgress?.tier1Rate || 300)).toLocaleString()})
-              </span>
-            </div>
-          </div>
-
-          {/* 4-Card Summary Metrics */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-2">
-            
-            {/* Card 1: Live Month Won */}
-            <div className="bg-slate-950/60 border border-slate-800/80 rounded-2xl p-3.5 space-y-1">
-              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest font-mono block">
-                MONTH WON TOTAL
-              </span>
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-black text-slate-100 font-mono">
-                  {monthlyProgress?.wonCount || 0}
-                </span>
-                <span className="text-[11px] text-slate-400 font-semibold">candidates</span>
-              </div>
-              <p className="text-[10px] text-slate-500 font-medium">
-                {monthlyProgress?.isTargetAchieved
-                  ? `Target reached! Earning full INR ${monthlyProgress?.tier1Rate} per candidate.`
-                  : `${(monthlyProgress?.targetWonCount || 15) - (monthlyProgress?.wonCount || 0)} more to unlock INR ${monthlyProgress?.tier1Rate} tier.`}
-              </p>
-            </div>
-
-            {/* Card 2: Active Rate Tier */}
-            <div className="bg-slate-950/60 border border-slate-800/80 rounded-2xl p-3.5 space-y-1">
-              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest font-mono block">
-                APPLICABLE RATE TIER
-              </span>
-              <div className="flex items-baseline gap-2">
-                <span className={`text-2xl font-black font-mono ${
-                  monthlyProgress?.isTargetAchieved ? 'text-emerald-400' : 'text-amber-400'
-                }`}>
-                  INR {monthlyProgress?.applicableRate || 150}
-                </span>
-                <span className="text-[11px] text-slate-400 font-semibold">/ candidate</span>
-              </div>
-              <p className="text-[10px] text-slate-500 font-medium">
-                {monthlyProgress?.isTargetAchieved
-                  ? `Achieved ≥ 15: Full INR ${monthlyProgress?.tier1Rate || 300} rate active`
-                  : `< 15 won: Sub-target INR ${monthlyProgress?.tier2Rate || 150} rate active`}
-              </p>
-            </div>
-
-            {/* Card 3: Projected Payout per Coord */}
-            <div className="bg-slate-950/60 border border-slate-800/80 rounded-2xl p-3.5 space-y-1">
-              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest font-mono block">
-                MONTH-END PAYOUT (EACH)
-              </span>
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-black text-emerald-400 font-mono">
-                  INR {monthlyProgress?.projectedPayoutPerCoord?.toLocaleString() || 0}
-                </span>
-                <span className="text-[11px] text-slate-400 font-semibold">CR</span>
-              </div>
-              <p className="text-[10px] text-slate-500 font-medium">
-                Both Bishwo & Priya each receive this amount at month end.
-              </p>
-            </div>
-
-            {/* Card 4: Beneficiaries */}
-            <div className="bg-slate-950/60 border border-slate-800/80 rounded-2xl p-3.5 space-y-1.5 flex flex-col justify-between">
-              <div>
-                <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest font-mono block">
-                  ELIGIBLE BENEFICIARIES
-                </span>
-                <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs font-black">
-                    <span>Bishwo</span>
-                    <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/20 text-amber-200">BDM</span>
-                  </div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-300 text-xs font-black">
-                    <span>Priya</span>
-                    <span className="text-[9px] px-1 py-0.2 rounded bg-blue-500/20 text-blue-200">Manager</span>
-                  </div>
-                </div>
-              </div>
-              
-              {/* Toggle Won Candidates List */}
-              {(monthlyProgress?.wonLeads?.length || 0) > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowWonLeadsDrawer(prev => !prev)}
-                  className="text-[10px] text-indigo-400 hover:text-indigo-300 font-bold underline transition self-start cursor-pointer flex items-center gap-1"
-                >
-                  <span>{showWonLeadsDrawer ? 'Hide won candidates' : `View ${monthlyProgress?.wonLeads?.length} won candidates`}</span>
-                  <ChevronDown className={`w-3 h-3 transition-transform ${showWonLeadsDrawer ? 'rotate-180' : ''}`} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Won Candidates Collapsible Drawer */}
-          {showWonLeadsDrawer && (monthlyProgress?.wonLeads?.length || 0) > 0 && (
-            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2 animate-in fade-in duration-200">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-black text-slate-300 uppercase tracking-wider">
-                  Won Candidates in {monthlyProgress?.monthLabel} ({monthlyProgress?.wonLeads?.length})
-                </span>
-                <span className="text-[10px] font-mono text-slate-500">
-                  Target milestone: {monthlyProgress?.targetWonCount} won
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
-                {monthlyProgress?.wonLeads.map((wl, idx) => (
-                  <div key={wl.id} className="p-2 rounded-xl bg-slate-900 border border-slate-800/80 text-xs flex items-center justify-between">
-                    <div className="space-y-0.5 truncate pr-2">
-                      <p className="font-bold text-slate-200 truncate">{idx + 1}. {wl.name}</p>
-                      <p className="text-[10px] text-slate-500 font-mono truncate">{wl.phone} • {wl.assignedTo}</p>
+              {/* Admin-only Unassigned Coordinator Notice */}
+              {isAdminUser && revenueSummary && (revenueSummary.unassignedPaidEntries.length > 0 || revenueSummary.unassignedPendingEntries.length > 0) && (
+                <div className="bg-amber-950/30 border border-amber-500/30 rounded-2xl p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 text-xs text-amber-200 font-semibold">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        <strong>{revenueSummary.unassignedPaidEntries.length}</strong> paid & <strong>{revenueSummary.unassignedPendingEntries.length}</strong> pending CGP Operations entries in {revenueSummary.monthLabel} have an empty Coordinator field (not attributed to any coordinator).
+                      </span>
                     </div>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 font-mono font-bold shrink-0">
-                      Won
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowUnassignedOps(prev => !prev)}
+                      className="text-[11px] font-black uppercase text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                    >
+                      {showUnassignedOps ? 'Hide Unassigned' : 'Inspect Unassigned'}
+                    </button>
                   </div>
-                ))}
-              </div>
+
+                  {showUnassignedOps && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2 border-t border-amber-500/20 max-h-48 overflow-y-auto">
+                      {[...revenueSummary.unassignedPaidEntries, ...revenueSummary.unassignedPendingEntries].map((u) => (
+                        <div key={u.id} className="p-2 rounded-xl bg-slate-950/70 border border-slate-800 text-xs flex items-center justify-between gap-2">
+                          <div className="truncate">
+                            <p className="font-bold text-slate-200 truncate">{u.candidateName}</p>
+                            <p className="text-[10px] text-slate-500 font-mono truncate">
+                              {u.enrollNo} • {u.stageName} • {u.status === 'Paid' ? u.paidDate : `Due ${u.targetMonth}`}
+                            </p>
+                          </div>
+                          <span className={`font-mono font-black shrink-0 ${u.status === 'Paid' ? 'text-emerald-400' : 'text-amber-300'}`}>
+                            ₹{u.amount.toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
 
         {/* DATA VAULT & PERMANENT SAFE STORAGE HUB */}
         <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/40 border border-slate-750 rounded-2xl p-4 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -2693,106 +3392,186 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
         </div>
       )}
 
-      {/* EDIT MONTHLY TARGET SETTINGS MODAL */}
-      {isTargetEditModalOpen && (
+      {/* EDIT REVENUE TARGET & INCENTIVE SLABS MODAL */}
+      {isSlabEditModalOpen && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4 text-left">
-          <div className="bg-slate-850 rounded-3xl shadow-2xl border border-slate-750 w-full max-w-lg p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150 text-slate-100">
+          <div className="bg-slate-850 rounded-3xl shadow-2xl border border-slate-750 w-full max-w-2xl p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150 text-slate-100 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-750 pb-3">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-indigo-500/20 border border-indigo-500/30 rounded-xl text-indigo-400">
-                  <Target className="w-5 h-5" />
+                  <Layers className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-extrabold text-slate-100 text-sm uppercase">Configure Monthly Target</h3>
-                  <p className="text-[10px] font-mono text-slate-400">ADMIN CONTROL • COORD BISHWO & PRIYA</p>
+                  <h3 className="font-extrabold text-slate-100 text-sm uppercase">Configure Monthly Revenue Target & Slabs</h3>
+                  <p className="text-[10px] font-mono text-slate-400">ADMIN CONTROL • AMOUNT-BASED CGP OPERATIONS SLABS</p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setIsTargetEditModalOpen(false)}
+                onClick={() => setIsSlabEditModalOpen(false)}
                 className="p-1 text-slate-400 hover:text-slate-100 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveTargetSettings} className="space-y-4">
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-slate-300 block">
-                  Monthly Won Target (Candidates)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={targetWonCountInput}
-                  onChange={(e) => setTargetWonCountInput(Number(e.target.value) || 1)}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-750 rounded-xl text-sm font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
-                  placeholder="e.g. 15"
-                  required
-                />
-                <p className="text-[10px] text-slate-400">Default is 15 won per month.</p>
+            {slabModalError && (
+              <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300 font-semibold">
+                {slabModalError}
               </div>
+            )}
 
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleSaveSlabSettings} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-slate-300 block">
-                    Target Met Rate (INR / candidate)
+                    Default Monthly Target (INR)
                   </label>
                   <input
                     type="number"
-                    min="0"
-                    value={tier1RateInput}
-                    onChange={(e) => setTier1RateInput(Number(e.target.value) || 0)}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-750 rounded-xl text-sm font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
-                    placeholder="e.g. 300"
+                    min="1000"
+                    step="1000"
+                    value={editDefaultTarget}
+                    onChange={(e) => setEditDefaultTarget(Number(e.target.value) || 0)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-750 rounded-xl text-sm font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
                     required
                   />
-                  <p className="text-[10px] text-slate-400">
-                    Applied when won &gt;= target. (15 won * 300 = INR 4,500)
-                  </p>
+                  <p className="text-[10px] text-slate-400">e.g. 300000 for 3 Lac monthly collection target.</p>
                 </div>
 
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-slate-300 block">
-                    Below Target Rate (INR / candidate)
+                    Payout Calculation Basis
                   </label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={tier2RateInput}
-                    onChange={(e) => setTier2RateInput(Number(e.target.value) || 0)}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-750 rounded-xl text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
-                    placeholder="e.g. 150"
-                    required
-                  />
-                  <p className="text-[10px] text-slate-400">
-                    Applied when won &lt; target. (14 won * 150 = INR 2,100)
-                  </p>
+                  <select
+                    value={editPayoutMode}
+                    onChange={(e) => setEditPayoutMode(e.target.value as 'percent_of_achieved' | 'percent_of_milestone')}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-750 rounded-xl text-xs font-bold text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="percent_of_milestone">% of Reached Slab Milestone (e.g. 3% of 3L = ₹9,000)</option>
+                    <option value="percent_of_achieved">% of Total Month Achieved Amount</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400">Determines whether % multiplies milestone or full achieved amount.</p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                    Incentive Percentage Slabs
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditSlabs(prev => [
+                        ...prev,
+                        {
+                          id: `slab_${Date.now()}`,
+                          label: `${prev.length + 2} Lac Slab`,
+                          minAmount: (prev[prev.length - 1]?.minAmount || 200000) + 100000,
+                          percent: (prev[prev.length - 1]?.percent || 1) + 1
+                        }
+                      ])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 text-[11px] font-black uppercase flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Slab</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {editSlabs.map((slab, idx) => (
+                    <div key={slab.id || idx} className="grid grid-cols-12 gap-2 items-center bg-slate-900/80 border border-slate-800 p-2.5 rounded-xl">
+                      <div className="col-span-4 space-y-0.5">
+                        <span className="text-[9px] font-mono text-slate-500 uppercase">Slab Label</span>
+                        <input
+                          type="text"
+                          value={slab.label}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setEditSlabs(prev => prev.map((s, i) => (i === idx ? { ...s, label: v } : s)));
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100"
+                          placeholder="3 Lac Slab"
+                        />
+                      </div>
+                      <div className="col-span-4 space-y-0.5">
+                        <span className="text-[9px] font-mono text-slate-500 uppercase">Min Target (INR)</span>
+                        <input
+                          type="number"
+                          min="1000"
+                          step="1000"
+                          value={slab.minAmount}
+                          onChange={(e) => {
+                            const v = Number(e.target.value) || 0;
+                            setEditSlabs(prev => prev.map((s, i) => (i === idx ? { ...s, minAmount: v } : s)));
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                      <div className="col-span-3 space-y-0.5">
+                        <span className="text-[9px] font-mono text-slate-500 uppercase">Incentive %</span>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.25"
+                          value={slab.percent}
+                          onChange={(e) => {
+                            const v = Number(e.target.value) || 0;
+                            setEditSlabs(prev => prev.map((s, i) => (i === idx ? { ...s, percent: v } : s)));
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-emerald-300"
+                        />
+                      </div>
+                      <div className="col-span-1 flex justify-end pt-3">
+                        <button
+                          type="button"
+                          onClick={() => setEditSlabs(prev => prev.filter((_, i) => i !== idx))}
+                          disabled={editSlabs.length <= 1}
+                          className="p-1.5 text-rose-400 hover:bg-rose-500/15 rounded-lg disabled:opacity-30 cursor-pointer"
+                          title="Remove Slab"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
 
               <div className="p-3 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-300 space-y-1">
-                <p className="font-bold text-slate-200">Rule Summary:</p>
-                <p>• <strong>15 Won (Target):</strong> Bishwo & Priya get <strong>INR {(15 * tier1RateInput).toLocaleString()}</strong> each.</p>
-                <p>• <strong>16 Won:</strong> Bishwo & Priya get <strong>INR {(16 * tier1RateInput).toLocaleString()}</strong> each (INR {tier1RateInput}/candidate).</p>
-                <p>• <strong>14 Won:</strong> Bishwo & Priya get <strong>INR {(14 * tier2RateInput).toLocaleString()}</strong> each (INR {tier2RateInput}/candidate).</p>
+                <p className="font-bold text-slate-200">Live Slab Preview:</p>
+                {editSlabs
+                  .slice()
+                  .sort((a, b) => a.minAmount - b.minAmount)
+                  .map((s, i) => (
+                    <p key={s.id || i}>
+                      • <strong>{s.label || `Slab ${i + 1}`}</strong> (≥ ₹{(Number(s.minAmount) || 0).toLocaleString()}):{' '}
+                      <strong className="text-emerald-400">{s.percent}%</strong> →{' '}
+                      <strong className="text-slate-100">
+                        ₹{Math.round(((Number(s.minAmount) || 0) * (Number(s.percent) || 0)) / 100).toLocaleString()} INR
+                      </strong>{' '}
+                      at milestone
+                    </p>
+                  ))}
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-750">
                 <button
                   type="button"
-                  onClick={() => setIsTargetEditModalOpen(false)}
+                  onClick={() => setIsSlabEditModalOpen(false)}
                   className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={savingTargetSettings}
+                  disabled={savingSlabSettings}
                   className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  {savingTargetSettings && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Save Settings</span>
+                  {savingSlabSettings && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Save Slabs & Target</span>
                 </button>
               </div>
             </form>

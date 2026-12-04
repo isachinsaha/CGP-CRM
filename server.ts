@@ -62,6 +62,10 @@ import {
   saveMonthlyTargetSettings,
   getMonthlyTargetProgress,
   settleMonthlyTargetPayout,
+  getRevenueTargetSettings,
+  saveRevenueTargetSettings,
+  getRevenueTargetSummary,
+  settleRevenueIncentivePayout,
   createFullDatabaseBackup,
   generateFullXLSXBuffer,
   executeScheduledFullBackup,
@@ -95,6 +99,7 @@ import { isDefaultExperience, getEffectiveExperience, getEffectiveIntake, isCoor
 import { DEFAULT_WHATSAPP_TEMPLATES, sendWhatsAppMessage, replaceTemplatePlaceholders, formatPhoneForWhatsApp, fetchMetaWhatsAppTemplates } from './src/server/whatsapp.ts';
 import { generateCandidateCvPdf, autoGenerateAndPersistCandidateCv } from './src/server/cvGenerator.ts';
 import { computeSentinelOverview, applyAiAssistantFix, askAiCopilot, getLeadSpecificAiSuggestions } from './src/server/aiSentinel.ts';
+import { startOpsPaymentsRealtimeListener, onOpsPaymentsUpdated } from './src/server/opsSync.ts';
 import compression from 'compression';
 
 const app = express();
@@ -2536,10 +2541,12 @@ app.put('/api/leads/:id', async (req, res) => {
     if (coordinatorToIncentivize) {
       const cleanCoord = String(coordinatorToIncentivize).trim().toLowerCase();
       const prevCoord = snapshotLead.assignedTo ? String(snapshotLead.assignedTo).trim().toLowerCase() : cleanCoord;
+      const revSettings = await getRevenueTargetSettings();
+      const allowLegacyPerCandidateCredits = revSettings.disableLegacyPerCandidateCredits === false;
       
-      // 1. Closed Won Trigger
+      // 1. Closed Won Trigger (only if legacy per-candidate credits explicitly re-enabled)
       const isClosedWonTransition = (stage === 'won' && snapshotLead.stage !== 'won');
-      if (isClosedWonTransition) {
+      if (allowLegacyPerCandidateCredits && isClosedWonTransition) {
         try {
           await awardWonIncentivesForLead(
             snapshotLead.id,
@@ -2553,9 +2560,9 @@ app.put('/api/leads/:id', async (req, res) => {
         }
       }
 
-      // 2. Closed Won Reversal (Debit) Trigger
+      // 2. Closed Won Reversal (Debit) Trigger (only reverses if prior net won credits exist)
       const isClosedWonReversal = (snapshotLead.stage === 'won' && stage !== undefined && stage !== 'won');
-      if (isClosedWonReversal) {
+      if (allowLegacyPerCandidateCredits && isClosedWonReversal) {
         try {
           await rollbackWonIncentivesForLead(
             snapshotLead.id,
@@ -2567,14 +2574,14 @@ app.put('/api/leads/:id', async (req, res) => {
         }
       }
 
-      // 2b. Won lead reassignment Trigger (Rollback previous team credits, award new team credits)
+      // 2b. Won lead reassignment Trigger
       const isWonReassignment = (
         snapshotLead.stage === 'won' &&
         (stage === undefined || stage === 'won') &&
         assignedTo !== undefined &&
         cleanCoord !== prevCoord
       );
-      if (isWonReassignment) {
+      if (allowLegacyPerCandidateCredits && isWonReassignment) {
         try {
           await rollbackWonIncentivesForLead(
             snapshotLead.id,
@@ -2593,7 +2600,7 @@ app.put('/api/leads/:id', async (req, res) => {
         }
       }
 
-      // 2c. Already-Won project/country rule upgrade check (e.g. changing country to Japan after marking Won)
+      // 2c. Already-Won project/country rule upgrade check
       const isWonRuleUpgrade = (
         !isClosedWonTransition &&
         !isWonReassignment &&
@@ -2601,7 +2608,7 @@ app.put('/api/leads/:id', async (req, res) => {
         (stage === undefined || stage === 'won') &&
         ((country !== undefined && country !== snapshotLead.country) || (project !== undefined && project !== snapshotLead.project))
       );
-      if (isWonRuleUpgrade) {
+      if (allowLegacyPerCandidateCredits && isWonRuleUpgrade) {
         try {
           await awardWonIncentivesForLead(
             snapshotLead.id,
@@ -2615,7 +2622,7 @@ app.put('/api/leads/:id', async (req, res) => {
         }
       }
 
-      // 3. Office Visited Checkbox Trigger & Reversal (Independent INR 11)
+      // 3. Office Visited Checkbox Timestamp Tracking (INR 11 incentive remains LIVE)
       const wasOfficeVisitedActive = !!snapshotLead.docOfficeVisited;
       const isOfficeVisitedActiveNow = !!(
         docOfficeVisited !== undefined ? docOfficeVisited : snapshotLead.docOfficeVisited
@@ -2672,7 +2679,7 @@ app.put('/api/leads/:id', async (req, res) => {
         }
       }
 
-      // 3b. Interview Attended Checkbox Trigger & Reversal (Independent INR 11)
+      // 3b. Interview Attended Checkbox Timestamp Tracking (INR 11 incentive remains LIVE)
       const wasInterviewAttendedActive = !!snapshotLead.docInterviewAttended;
       const isInterviewAttendedActiveNow = !!(
         docInterviewAttended !== undefined ? docInterviewAttended : snapshotLead.docInterviewAttended
@@ -5263,13 +5270,16 @@ app.post('/api/leads/:id/restore', async (req, res) => {
 
     if (targetLead.stage === 'won' && targetLead.assignedTo) {
       try {
-        await awardWonIncentivesForLead(
-          targetLead.id,
-          targetLead.assignedTo,
-          targetLead.name || targetLead.id,
-          targetLead.project,
-          targetLead.country
-        );
+        const revSettings = await getRevenueTargetSettings();
+        if (revSettings.disableLegacyPerCandidateCredits === false) {
+          await awardWonIncentivesForLead(
+            targetLead.id,
+            targetLead.assignedTo,
+            targetLead.name || targetLead.id,
+            targetLead.project,
+            targetLead.country
+          );
+        }
       } catch (awardErr) {
         console.error('Failed to re-award Won incentives on restore:', awardErr);
       }
@@ -6671,7 +6681,7 @@ app.get('/api/monthly-target-progress', async (req, res) => {
   }
 });
 
-// POST execute month-end payout settlement to Bishwo and Priya's wallets
+// POST execute month-end payout settlement to Bishwo and Priya's wallets (legacy endpoint kept for compatibility)
 app.post('/api/monthly-target-settle', async (req, res) => {
   try {
     const { monthKey, note } = req.body;
@@ -6679,6 +6689,110 @@ app.post('/api/monthly-target-settle', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// --- AMOUNT-BASED REVENUE INCENTIVE SLABS & CGP OPERATIONS AUTO-SYNC ---
+
+// GET revenue target & slab configuration
+app.get('/api/revenue-incentive-settings', async (_req, res) => {
+  try {
+    const settings = await getRevenueTargetSettings();
+    res.json(settings);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// POST update revenue target & slab configuration (Admin only)
+app.post('/api/revenue-incentive-settings', async (req, res) => {
+  try {
+    if (!(await checkIsAdmin(req))) {
+      res.status(403).json({ error: 'Forbidden: Only administrators can update revenue incentive slabs & targets.' });
+      return;
+    }
+    const {
+      defaultMonthlyTargetAmount,
+      slabs,
+      payoutMode,
+      coordinatorConfigs,
+      excludedCoordinators,
+      disableLegacyPerCandidateCredits
+    } = req.body || {};
+
+    const updated = await saveRevenueTargetSettings({
+      defaultMonthlyTargetAmount,
+      slabs,
+      payoutMode,
+      coordinatorConfigs,
+      excludedCoordinators,
+      disableLegacyPerCandidateCredits
+    });
+    res.json({ success: true, settings: updated });
+  } catch (err) {
+    const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
+    res.status(status).json({ error: (err as Error).message });
+  }
+});
+
+// GET live monthly revenue progress auto-fetched from CGP Operations CRM (RBAC enforced)
+app.get('/api/revenue-incentive-progress', async (req, res) => {
+  try {
+    const monthKey = req.query.month as string | undefined;
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const isAdmin = await checkIsAdmin(req);
+    const requesterAgent = String(req.headers['x-agent-id'] || '').trim().toLowerCase();
+
+    const coordinatorFilter = isAdmin && req.query.coordinator
+      ? String(req.query.coordinator)
+      : undefined;
+
+    const summary = await getRevenueTargetSummary(monthKey, {
+      forceOpsRefresh: forceRefresh,
+      coordinatorFilter
+    });
+
+    if (!isAdmin) {
+      const normRequester = normalizeCoordUsername(requesterAgent);
+      res.json({
+        ...summary,
+        unassignedPaidEntries: [],
+        unassignedPendingEntries: [],
+        coordinators: (summary.coordinators || []).map((c) => {
+          const isSelf =
+            Boolean(normRequester) &&
+            normRequester !== 'unassigned' &&
+            normalizeCoordUsername(c.username) === normRequester;
+          if (isSelf) return c;
+          return {
+            ...c,
+            paidEntries: [],
+            pendingPipelineEntries: []
+          };
+        })
+      });
+      return;
+    }
+
+    res.json(summary);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// POST settle earned monthly revenue slab incentive into coordinator wallet(s) without altering existing balance (Admin only)
+app.post('/api/revenue-incentive-settle', async (req, res) => {
+  try {
+    if (!(await checkIsAdmin(req))) {
+      res.status(403).json({ error: 'Forbidden: Only administrators can settle monthly incentive payouts.' });
+      return;
+    }
+    const { monthKey, username, note } = req.body || {};
+    const result = await settleRevenueIncentivePayout(monthKey, username, note);
+    res.json(result);
+  } catch (err) {
+    const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
+    res.status(status).json({ error: (err as Error).message });
   }
 });
 
@@ -9418,6 +9532,16 @@ async function startServer() {
     console.log(`🌐 Port Bind: http://localhost:${PORT}`);
     console.log(`⏰ Monday Automatic Full Backup Cron: ACTIVE`);
     console.log(`-----------------------------------------`);
+    startOpsPaymentsRealtimeListener();
+    let opsAutoSettleTimer: NodeJS.Timeout | null = null;
+    onOpsPaymentsUpdated(() => {
+      if (opsAutoSettleTimer) clearTimeout(opsAutoSettleTimer);
+      opsAutoSettleTimer = setTimeout(() => {
+        getRevenueTargetSummary(undefined, { forceOpsRefresh: false }).catch((err) => {
+          console.warn('[Revenue Auto-Credit] Background milestone check skipped:', err?.message || err);
+        });
+      }, 2500);
+    });
   });
 
   // Cloud Run / Google Front End keep-alive optimization to prevent connection race conditions

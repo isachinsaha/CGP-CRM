@@ -220,7 +220,7 @@
     },
     "SettingsDoc": {
       "title": "SettingsDoc",
-      "description": "System configuration documents (WhatsApp auto-reply, monthly targets).",
+      "description": "System configuration documents (WhatsApp auto-reply, revenue incentive slabs & monthly targets).",
       "type": "object",
       "properties": {
         "updatedAt": { "type": "string" }
