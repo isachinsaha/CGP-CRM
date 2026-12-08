@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Lead, LeadStage, StatSummary, Coordinator, WhatsAppTemplate } from './types.ts';
+import { Lead, LeadStage, StatSummary, Coordinator, WhatsAppTemplate, CoordinatorRevenueProgress, RevenueTargetSummary } from './types.ts';
 import { 
   LayoutGrid, Table, BarChart3, Briefcase, ShieldAlert, Sparkles,
   RefreshCw, MessageSquare, Plus, HelpCircle, Layers, Lock, User, Check, X, Shield,
@@ -46,6 +46,7 @@ import MediaLibrary from './components/MediaLibrary.tsx';
 import { DuplicateManagerModal } from './components/DuplicateManagerModal.tsx';
 import { AiSentinelModal } from './components/AiSentinelModal.tsx';
 import { FloatingAiAssistant } from './components/FloatingAiAssistant.tsx';
+import TargetSummaryPopup from './components/TargetSummaryPopup.tsx';
 
 // Import local assets
 
@@ -248,20 +249,92 @@ export default function App() {
     }
   }, [theme]);
 
-  // Auto welcome greeting when user logs in or restores session
+  const [targetPopupData, setTargetPopupData] = useState<{
+    monthLabel: string;
+    coordinators: CoordinatorRevenueProgress[];
+    currentCoordUsername: string | null;
+    totalAchieved: number;
+    totalTarget: number;
+  } | null>(null);
+  const [isTargetPopupOpen, setIsTargetPopupOpen] = useState(false);
+
+  // Auto welcome greeting + individual coordinator target popup on login or refresh
   useEffect(() => {
-    if (currentUser) {
-      const hr = new Date().getHours();
-      let timeGreeting = 'Good evening';
-      if (hr >= 5 && hr < 12) timeGreeting = 'Good morning';
-      else if (hr >= 12 && hr < 17) timeGreeting = 'Good afternoon';
-      
-      setToastMessage(`${timeGreeting}, ${currentUser.displayName}!`);
-      const timer = setTimeout(() => {
-        setToastMessage(null);
-      }, 5000);
-      return () => clearTimeout(timer);
+    if (!currentUser) {
+      setIsTargetPopupOpen(false);
+      setTargetPopupData(null);
+      return;
     }
+
+    const hr = new Date().getHours();
+    let timeGreeting = 'Good evening';
+    if (hr >= 5 && hr < 12) timeGreeting = 'Good morning';
+    else if (hr >= 12 && hr < 17) timeGreeting = 'Good afternoon';
+
+    setToastMessage(`${timeGreeting}, ${currentUser.displayName}!`);
+    const timer = setTimeout(() => {
+      setToastMessage(null);
+    }, 5000);
+
+    let cancelled = false;
+    const normalizeCoordUser = (name?: string) => {
+      const clean = String(name || '').trim().toLowerCase();
+      if (clean === 'eden' || clean === 'edenla') return 'edenla';
+      if (clean === 'sachin' || clean === 'sachinsaha') return 'sachinsaha';
+      if (clean === 'bishwo' || clean.includes('bishwo')) return 'bishwo';
+      return clean;
+    };
+
+    const myNorm = normalizeCoordUser(currentUser.username);
+    if (myNorm && myNorm !== 'test') {
+      fetch('/api/revenue-incentive-progress', {
+        headers: {
+          'x-user-role': currentUser.role || 'agent',
+          'x-agent-id': currentUser.username || ''
+        }
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: RevenueTargetSummary | null) => {
+          if (cancelled || !data || !Array.isArray(data.coordinators) || data.coordinators.length === 0) return;
+          const popupCoords = data.coordinators.filter((c) => {
+            const norm = normalizeCoordUser(c.username);
+            const roleUpper = String(c.role || '').trim().toUpperCase();
+            return norm !== 'bishwo' && roleUpper !== 'BDM';
+          });
+          if (popupCoords.length === 0) return;
+
+          const myCoordIdx = popupCoords.findIndex((c) => normalizeCoordUser(c.username) === myNorm);
+          const orderedCoords =
+            myCoordIdx > 0
+              ? [
+                  popupCoords[myCoordIdx],
+                  ...popupCoords.slice(0, myCoordIdx),
+                  ...popupCoords.slice(myCoordIdx + 1)
+                ]
+              : popupCoords;
+          const matchedCoordUsername = myCoordIdx >= 0 ? popupCoords[myCoordIdx].username : null;
+          const popupTotalAchieved = orderedCoords.reduce((sum, c) => sum + (Number(c.achievedAmount) || 0), 0);
+          const popupTotalTarget = orderedCoords.reduce((sum, c) => sum + (Number(c.monthlyTargetAmount) || 0), 0);
+
+          setTargetPopupData({
+            monthLabel: data.monthLabel || 'Current Month',
+            coordinators: orderedCoords,
+            currentCoordUsername: matchedCoordUsername,
+            totalAchieved: popupTotalAchieved,
+            totalTarget: popupTotalTarget
+          });
+          setIsTargetPopupOpen(true);
+        })
+        .catch(() => {});
+    } else {
+      setIsTargetPopupOpen(false);
+      setTargetPopupData(null);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [currentUser?.username]);
 
   // Listen for Escape and Click Outside to close open dropdowns/modals
@@ -275,6 +348,7 @@ export default function App() {
         setIsMetadataManagerOpen(false);
         setIsIncentiveRulesOpen(false);
         setIsAdminMenuOpen(false);
+        setIsTargetPopupOpen(false);
       }
     };
     const handleClickOutside = (e: MouseEvent) => {
@@ -2379,6 +2453,18 @@ export default function App() {
       {!isSentinelOpen && (
         <FloatingAiAssistant onOpen={() => setIsSentinelOpen(true)} />
       )}
+
+      {/* Coordinator Login / Refresh Team Monthly Target Popup */}
+      <TargetSummaryPopup
+        isOpen={isTargetPopupOpen}
+        monthLabel={targetPopupData?.monthLabel || ''}
+        coordinators={targetPopupData?.coordinators || []}
+        currentCoordUsername={targetPopupData?.currentCoordUsername || null}
+        totalAchieved={targetPopupData?.totalAchieved || 0}
+        totalTarget={targetPopupData?.totalTarget || 0}
+        onClose={() => setIsTargetPopupOpen(false)}
+        onOpenWallet={() => setActiveTab('wallet')}
+      />
 
     </div>
   );

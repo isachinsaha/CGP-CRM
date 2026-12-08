@@ -311,6 +311,7 @@ export interface CoordinatorTargetConfig {
   username: string;
   monthlyTargetAmount: number;
   slabs?: IncentiveSlab[];
+  extraLacPercentAfterSix?: number;
 }
 
 export interface RevenueTargetSettings {
@@ -355,6 +356,7 @@ export interface CoordinatorRevenueProgress {
   role: string;
   monthlyTargetAmount: number;
   slabs: IncentiveSlab[];
+  extraLacPercentAfterSix?: number;
   achievedAmount: number;
   pendingToTargetAmount: number;
   scheduledPendingAmount: number;

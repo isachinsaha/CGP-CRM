@@ -32,7 +32,7 @@ export default function IncentiveRulesManager({
     { id: 'slab_2l', label: '2 Lac Milestone', minAmount: 200000, percent: 1 },
     { id: 'slab_3l', label: '3 Lac Target', minAmount: 300000, percent: 3 }
   ]);
-  const [payoutMode, setPayoutMode] = useState<'percent_of_achieved' | 'percent_of_milestone'>('percent_of_achieved');
+  const [payoutMode, setPayoutMode] = useState<'percent_of_achieved' | 'percent_of_milestone'>('percent_of_milestone');
   const [coordinatorConfigs, setCoordinatorConfigs] = useState<Record<string, CoordinatorTargetConfig>>({});
   const [disableLegacyPerCandidateCredits, setDisableLegacyPerCandidateCredits] = useState<boolean>(true);
   const [coordinatorsList, setCoordinatorsList] = useState<Coordinator[]>([]);

@@ -151,6 +151,38 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
     return new Date(y, m - 1, 1).toLocaleString('en-US', { month: 'short', year: 'numeric' });
   }, []);
 
+  const fetchWalletData = React.useCallback(async () => {
+    setWalletLoading(true);
+    setWalletError(null);
+    try {
+      if (currentUser?.role === 'admin') {
+        const res = await fetch('/api/wallets');
+        if (!res.ok) throw new Error('Failed to fetch coordinator wallets.');
+        const data = await res.json();
+        setWallets(data);
+        
+        if (data.length > 0) {
+          setActiveWalletUsername(prev => {
+            const current = prev || data[0].username;
+            const found = data.find((w: Wallet) => w.username === current);
+            setSelectedWallet(found || data[0]);
+            return current;
+          });
+        }
+      } else if (currentUser?.username) {
+        const res = await fetch(`/api/wallets/${currentUser.username}`);
+        if (!res.ok) throw new Error('Failed to fetch wallet.');
+        const data = await res.json();
+        setSelectedWallet(data);
+        setActiveWalletUsername(currentUser.username);
+      }
+    } catch (err: any) {
+      setWalletError(err.message);
+    } finally {
+      setWalletLoading(false);
+    }
+  }, [currentUser?.role, currentUser?.username]);
+
   const fetchRevenueProgress = React.useCallback(async (monthKey?: string, forceRefresh = false) => {
     if (forceRefresh) {
       setSyncingOpsNow(true);
@@ -193,19 +225,8 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
           });
         }
         if (data.coordinators.some(c => c.settledAmount > 0)) {
-          // Ensure Coordinators Ledgers displays any newly auto-credited milestone payouts
-          fetch('/api/wallets', {
-            headers: {
-              'x-user-role': currentUser?.role || 'agent',
-              'x-agent-id': currentUser?.username || ''
-            }
-          }).then(r => r.ok ? r.json() : null).then(wData => {
-            if (Array.isArray(wData)) {
-              setWallets(wData);
-            } else if (wData && typeof wData === 'object' && wData.username) {
-              setSelectedWallet(wData);
-            }
-          }).catch(() => {});
+          // Ensure Coordinators Ledgers (including selectedWallet) displays any newly auto-credited milestone payouts
+          fetchWalletData().catch(() => {});
         }
       }
     } catch (err) {
@@ -214,7 +235,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
       setLoadingRevenueSummary(false);
       setSyncingOpsNow(false);
     }
-  }, [currentUser?.role, currentUser?.username]);
+  }, [currentUser?.role, currentUser?.username, fetchWalletData]);
 
   const handleSaveSlabSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -402,38 +423,6 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
       setReconcilingWallets(false);
     }
   };
-
-  const fetchWalletData = React.useCallback(async () => {
-    setWalletLoading(true);
-    setWalletError(null);
-    try {
-      if (currentUser?.role === 'admin') {
-        const res = await fetch('/api/wallets');
-        if (!res.ok) throw new Error('Failed to fetch coordinator wallets.');
-        const data = await res.json();
-        setWallets(data);
-        
-        if (data.length > 0) {
-          setActiveWalletUsername(prev => {
-            const current = prev || data[0].username;
-            const found = data.find((w: Wallet) => w.username === current);
-            setSelectedWallet(found || data[0]);
-            return current;
-          });
-        }
-      } else if (currentUser?.username) {
-        const res = await fetch(`/api/wallets/${currentUser.username}`);
-        if (!res.ok) throw new Error('Failed to fetch wallet.');
-        const data = await res.json();
-        setSelectedWallet(data);
-        setActiveWalletUsername(currentUser.username);
-      }
-    } catch (err: any) {
-      setWalletError(err.message);
-    } finally {
-      setWalletLoading(false);
-    }
-  }, [currentUser?.role, currentUser?.username]);
 
   useEffect(() => {
     if (subTab === 'wallet') {
@@ -1455,16 +1444,16 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                               isTargetMet ? 'text-emerald-300' : 'text-amber-300'
                             }`}
                           >
-                            ₹{c.pendingToTargetAmount.toLocaleString()}
+                            ₹{c.pendingToTargetAmount.toLocaleString('en-IN')}
                           </span>
                         </div>
 
                         <div className="flex items-center justify-between gap-1.5 text-xs font-extrabold font-mono">
                           <span className="text-emerald-300">
-                            Coll: ₹{c.achievedAmount.toLocaleString()}
+                            Coll: ₹{c.achievedAmount.toLocaleString('en-IN')}
                           </span>
                           <span className="text-slate-100">
-                            Target: ₹{c.monthlyTargetAmount.toLocaleString()}
+                            Target: ₹{c.monthlyTargetAmount.toLocaleString('en-IN')}
                           </span>
                         </div>
                       </div>
@@ -1496,7 +1485,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         <span className="text-slate-200">
                           Earned:{' '}
                           <strong className={`text-sm font-black font-mono ${c.earnedIncentiveAmount > 0 ? 'text-emerald-300' : 'text-white'}`}>
-                            ₹{c.earnedIncentiveAmount.toLocaleString()}
+                            ₹{c.earnedIncentiveAmount.toLocaleString('en-IN')}
                           </strong>
                           {unsettled > 0 && <span className="ml-1 text-amber-300 font-black">(Due)</span>}
                           {c.isSettledForMonth && unsettled === 0 && c.earnedIncentiveAmount > 0 && (
@@ -1660,7 +1649,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         }`}
                         title={
                           totalUnsettledAll > 0
-                            ? `Credit pending INR ${totalUnsettledAll.toLocaleString()} across eligible coordinators`
+                            ? `Credit pending INR ${totalUnsettledAll.toLocaleString('en-IN')} across eligible coordinators`
                             : 'No pending unsettled slab incentives for this month'
                         }
                       >
@@ -1669,7 +1658,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         ) : (
                           <Coins className="w-3.5 h-3.5" />
                         )}
-                        <span>{totalUnsettledAll > 0 ? `Settle Eligible (₹${totalUnsettledAll.toLocaleString()})` : 'All Settled'}</span>
+                        <span>{totalUnsettledAll > 0 ? `Settle Eligible (₹${totalUnsettledAll.toLocaleString('en-IN')})` : 'All Settled'}</span>
                       </button>
                     </>
                   )}
@@ -1685,8 +1674,8 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                     </p>
                     <p className="text-xs text-slate-200">
                       {confirmSettleTarget.mode === 'single'
-                        ? `Credit INR ${confirmSettleTarget.amount.toLocaleString()} earned slab incentive to ${confirmSettleTarget.displayName}'s wallet?`
-                        : `Credit INR ${confirmSettleTarget.amount.toLocaleString()} total unsettled slab incentives across eligible coordinators?`}{' '}
+                        ? `Credit INR ${confirmSettleTarget.amount.toLocaleString('en-IN')} earned slab incentive to ${confirmSettleTarget.displayName}'s wallet?`
+                        : `Credit INR ${confirmSettleTarget.amount.toLocaleString('en-IN')} total unsettled slab incentives across eligible coordinators?`}{' '}
                       Existing wallet balances will only increase by this delta.
                     </p>
                   </div>
@@ -1730,7 +1719,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                       <span className="text-xs sm:text-sm font-black font-mono text-slate-200">
                         <span className="text-emerald-300">{collectedPct}% Collected</span>
                         <span className="text-slate-500 mx-1.5">·</span>
-                        <span className="text-slate-200">Combined Target: ₹{revenueSummary.totals.targetAmount.toLocaleString()}</span>
+                        <span className="text-slate-200">Combined Target: ₹{revenueSummary.totals.targetAmount.toLocaleString('en-IN')}</span>
                       </span>
                     </div>
 
@@ -1774,7 +1763,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                           </p>
                         </div>
                         <p className="text-xl sm:text-2xl font-black text-emerald-300 font-mono tracking-tight shrink-0">
-                          ₹{revenueSummary.totals.achievedAmount.toLocaleString()}
+                          ₹{revenueSummary.totals.achievedAmount.toLocaleString('en-IN')}
                         </p>
                       </div>
 
@@ -1791,7 +1780,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                           </p>
                         </div>
                         <p className="text-xl sm:text-2xl font-black text-sky-300 font-mono tracking-tight shrink-0">
-                          ₹{revenueSummary.totals.scheduledPendingAmount.toLocaleString()}
+                          ₹{revenueSummary.totals.scheduledPendingAmount.toLocaleString('en-IN')}
                         </p>
                       </div>
                     </div>
@@ -1829,7 +1818,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         {displayedCoord.nextSlab ? (
                           <>
                             <span className="text-amber-300 font-black font-mono">
-                              ₹{displayedCoord.nextSlab.amountRemaining.toLocaleString()}
+                              ₹{displayedCoord.nextSlab.amountRemaining.toLocaleString('en-IN')}
                             </span>{' '}
                             more paid collection needed in {revenueSummary?.monthLabel} to reach{' '}
                             <span className="text-white font-bold">
@@ -1858,7 +1847,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                       >
                         <Coins className="w-4 h-4" />
                         <span>
-                          Credit ₹{Math.max(0, displayedCoord.earnedIncentiveAmount - displayedCoord.settledAmount).toLocaleString()} to Wallet
+                          Credit ₹{Math.max(0, displayedCoord.earnedIncentiveAmount - displayedCoord.settledAmount).toLocaleString('en-IN')} to Wallet
                         </span>
                       </button>
                     )}
@@ -1871,7 +1860,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         ACHIEVED ({revenueSummary?.monthLabel})
                       </span>
                       <p className="text-2xl sm:text-3xl font-black text-emerald-400 font-mono tracking-tight">
-                        ₹{displayedCoord.achievedAmount.toLocaleString()}
+                        ₹{displayedCoord.achievedAmount.toLocaleString('en-IN')}
                       </p>
                       <p className="text-xs sm:text-sm font-semibold text-slate-300">
                         {displayedCoord.paidEntries.length} paid installment(s)
@@ -1883,10 +1872,10 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         PENDING TO TARGET
                       </span>
                       <p className="text-2xl sm:text-3xl font-black text-amber-300 font-mono tracking-tight">
-                        ₹{displayedCoord.pendingToTargetAmount.toLocaleString()}
+                        ₹{displayedCoord.pendingToTargetAmount.toLocaleString('en-IN')}
                       </p>
                       <p className="text-xs sm:text-sm font-semibold text-slate-300">
-                        Target: ₹{displayedCoord.monthlyTargetAmount.toLocaleString()}
+                        Target: ₹{displayedCoord.monthlyTargetAmount.toLocaleString('en-IN')}
                       </p>
                     </div>
 
@@ -1895,11 +1884,11 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         EARNED INCENTIVE
                       </span>
                       <p className="text-2xl sm:text-3xl font-black text-indigo-300 font-mono tracking-tight">
-                        ₹{displayedCoord.earnedIncentiveAmount.toLocaleString()}
+                        ₹{displayedCoord.earnedIncentiveAmount.toLocaleString('en-IN')}
                       </p>
                       <p className="text-xs sm:text-sm font-semibold text-slate-300">
                         {displayedCoord.settledAmount > 0
-                          ? `Credited: ₹${displayedCoord.settledAmount.toLocaleString()}`
+                          ? `Credited: ₹${displayedCoord.settledAmount.toLocaleString('en-IN')}`
                           : displayedCoord.activeSlab
                             ? `${displayedCoord.activeSlab.percent}% active rate`
                             : 'Unlocks at first slab'}
@@ -1911,7 +1900,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         MONTH PIPELINE (DUE)
                       </span>
                       <p className="text-2xl sm:text-3xl font-black text-slate-100 font-mono tracking-tight">
-                        ₹{displayedCoord.scheduledPendingAmount.toLocaleString()}
+                        ₹{displayedCoord.scheduledPendingAmount.toLocaleString('en-IN')}
                       </p>
                       <p className="text-xs sm:text-sm font-semibold text-slate-300">
                         {displayedCoord.pendingPipelineEntries.length} pending installment(s)
@@ -1938,8 +1927,8 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                             <span>Target Pace vs Configured Slabs</span>
                           </span>
                           <span className="text-sm sm:text-base text-slate-200">
-                            <strong className="text-emerald-300 font-black">₹{displayedCoord.achievedAmount.toLocaleString()}</strong>
-                            <span className="text-slate-400"> / ₹{displayedCoord.monthlyTargetAmount.toLocaleString()}</span>
+                            <strong className="text-emerald-300 font-black">₹{displayedCoord.achievedAmount.toLocaleString('en-IN')}</strong>
+                            <span className="text-slate-400"> / ₹{displayedCoord.monthlyTargetAmount.toLocaleString('en-IN')}</span>
                             <span className="ml-2 text-indigo-300 font-black">({displayedCoord.progressPercent}%)</span>
                           </span>
                         </div>
@@ -1977,7 +1966,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                                     hit ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]' : 'bg-amber-300/85'
                                   }`}
                                   style={{ left: `${markerPct}%` }}
-                                  title={`${slab.label}: ₹${slab.minAmount.toLocaleString()} (${slab.percent}%)`}
+                                  title={`${slab.label}: ₹${slab.minAmount.toLocaleString('en-IN')} (${slab.percent}%)`}
                                 />
                               );
                             })}
@@ -2016,7 +2005,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         {/* Milestone Bracket Cards Below the Break Lines (Clear, Large, Supports 7-8+ Slabs) */}
                         <div className="space-y-2">
                           <span className="text-xs font-black uppercase tracking-wider text-slate-200 block">
-                            Configured Milestone Slabs ({sortedSlabs.length})
+                            Configured Milestone Slabs ({sortedSlabs.length}{displayedCoord.extraLacPercentAfterSix ? ' + Extra' : ''})
                           </span>
                           <div className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-nowrap gap-2">
                             {sortedSlabs.map((s) => {
@@ -2025,7 +2014,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                               return (
                                 <div
                                   key={s.id}
-                                  title={`${s.label}: ₹${s.minAmount.toLocaleString()} → ${s.percent}% (₹${milestonePayout.toLocaleString()})`}
+                                  title={`${s.label}: ₹${s.minAmount.toLocaleString('en-IN')} → ${s.percent}% (₹${milestonePayout.toLocaleString('en-IN')})`}
                                   className={`min-w-0 md:flex-1 overflow-hidden px-2.5 py-2 rounded-xl flex flex-col gap-0.5 ${
                                     hit
                                       ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
@@ -2042,15 +2031,42 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                                     </span>
                                   </div>
                                   <div className="flex items-center gap-1 flex-wrap text-[11px] xl:text-xs font-extrabold font-mono text-slate-200 leading-tight">
-                                    <span>₹{s.minAmount.toLocaleString()}</span>
+                                    <span>₹{s.minAmount.toLocaleString('en-IN')}</span>
                                     <span>→</span>
                                     <span className={hit ? 'text-emerald-300' : 'text-indigo-300'}>
-                                      ₹{milestonePayout.toLocaleString()}
+                                      ₹{milestonePayout.toLocaleString('en-IN')}
                                     </span>
                                   </div>
                                 </div>
                               );
                             })}
+                            {Boolean(displayedCoord.extraLacPercentAfterSix) && (
+                              <div
+                                title={`After 6 Lac: Direct ${displayedCoord.extraLacPercentAfterSix}% (₹${Math.round((100000 * (displayedCoord.extraLacPercentAfterSix || 0)) / 100).toLocaleString('en-IN')}) on every extra ₹1,00,000 reached`}
+                                className={`min-w-0 md:flex-1 overflow-hidden px-2.5 py-2 rounded-xl flex flex-col gap-0.5 ${
+                                  displayedCoord.achievedAmount >= 700000
+                                    ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
+                                    : 'bg-slate-900/75 border border-slate-800/80 text-slate-200'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                  <span className={`min-w-0 truncate text-xs font-black ${displayedCoord.achievedAmount >= 700000 ? 'text-emerald-300' : 'text-white'}`}>
+                                    {displayedCoord.achievedAmount >= 700000 ? '✓ ' : ''}
+                                    After 6 Lac
+                                  </span>
+                                  <span className={`shrink-0 text-xs font-black font-mono ${displayedCoord.achievedAmount >= 700000 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                    +{displayedCoord.extraLacPercentAfterSix}%
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 flex-wrap text-[11px] xl:text-xs font-extrabold font-mono text-slate-200 leading-tight">
+                                  <span>+1L</span>
+                                  <span>→</span>
+                                  <span className={displayedCoord.achievedAmount >= 700000 ? 'text-emerald-300' : 'text-indigo-300'}>
+                                    +₹{Math.round((100000 * (displayedCoord.extraLacPercentAfterSix || 0)) / 100).toLocaleString('en-IN')}/Lac
+                                  </span>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2148,7 +2164,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                                     <td className="py-2.5 px-3">
                                       <p className="font-bold text-slate-100">{entry.candidateName}</p>
                                       <p className="text-[10px] font-mono text-slate-500">
-                                        {entry.enrollNo || '—'} {entry.totalSellingFee ? `• Fee ₹${entry.totalSellingFee.toLocaleString()}` : ''}
+                                        {entry.enrollNo || '—'} {entry.totalSellingFee ? `• Fee ₹${entry.totalSellingFee.toLocaleString('en-IN')}` : ''}
                                       </p>
                                     </td>
                                     <td className="py-2.5 px-3 text-slate-300">
@@ -2167,7 +2183,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono font-black whitespace-nowrap">
                                       <span className={entry.status === 'Paid' ? 'text-emerald-400' : 'text-amber-300'}>
-                                        ₹{entry.amount.toLocaleString()}
+                                        ₹{entry.amount.toLocaleString('en-IN')}
                                       </span>
                                     </td>
                                   </tr>
@@ -2219,7 +2235,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                             </p>
                           </div>
                           <span className={`font-mono font-black shrink-0 ${u.status === 'Paid' ? 'text-emerald-400' : 'text-amber-300'}`}>
-                            ₹{u.amount.toLocaleString()}
+                            ₹{u.amount.toLocaleString('en-IN')}
                           </span>
                         </div>
                       ))}
@@ -2297,19 +2313,19 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400 font-semibold">Net Active Ledgers:</span>
                     <span className="font-mono font-black text-emerald-400">
-                      INR {wallets.reduce((acc, w) => acc + (Number(w.balance) || 0), 0).toLocaleString()}
+                      INR {wallets.reduce((acc, w) => acc + (Number(w.balance) || 0), 0).toLocaleString('en-IN')}
                     </span>
                   </div>
                   <div className="flex items-center justify-between pt-1 border-t border-slate-850 text-[10px]">
                     <span className="text-slate-500">Gross Credits Accrued:</span>
                     <span className="font-mono font-bold text-emerald-400/90">
-                      +INR {totalAgencyCredits.toLocaleString()}
+                      +INR {totalAgencyCredits.toLocaleString('en-IN')}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[10px]">
                     <span className="text-slate-500">Total Debits / Deductions:</span>
                     <span className="font-mono font-bold text-rose-400/90">
-                      -INR {totalAgencyDebits.toLocaleString()}
+                      -INR {totalAgencyDebits.toLocaleString('en-IN')}
                     </span>
                   </div>
                 </div>
@@ -2368,7 +2384,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                         <span className={`text-xs font-black font-mono px-2.5 py-1 rounded-lg ${
                           isActive ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-900 text-slate-300'
                         }`}>
-                          INR {w.balance?.toLocaleString()}
+                          INR {w.balance?.toLocaleString('en-IN')}
                         </span>
                       </button>
                     );
@@ -2406,17 +2422,17 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                 <div className="flex items-baseline justify-between">
                   <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest font-mono">Current Net Balance</span>
                   <span className="text-2xl font-extrabold text-emerald-400 font-mono">
-                    INR {selectedWallet?.balance?.toLocaleString() || 0}
+                    INR {selectedWallet?.balance?.toLocaleString('en-IN') || 0}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-850 text-[10px]">
                   <div className="bg-slate-950/50 p-2 rounded-xl border border-slate-800">
                     <span className="text-slate-500 block font-semibold">Total Earned (CR)</span>
-                    <span className="text-emerald-400 font-mono font-bold">+INR {selectedWalletCredits.toLocaleString()}</span>
+                    <span className="text-emerald-400 font-mono font-bold">+INR {selectedWalletCredits.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="bg-slate-950/50 p-2 rounded-xl border border-slate-800">
                     <span className="text-slate-500 block font-semibold">Total Debited (DR)</span>
-                    <span className="text-rose-400 font-mono font-bold">-INR {selectedWalletDebits.toLocaleString()}</span>
+                    <span className="text-rose-400 font-mono font-bold">-INR {selectedWalletDebits.toLocaleString('en-IN')}</span>
                   </div>
                 </div>
               </div>
@@ -2452,15 +2468,15 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                   <div>
                     <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest font-mono">NET WALLET BALANCE</p>
                     <p className="text-3xl font-extrabold text-emerald-400 font-mono tracking-tight mt-0.5">
-                      INR {selectedWallet.balance?.toLocaleString() || 0}
+                      INR {selectedWallet.balance?.toLocaleString('en-IN') || 0}
                     </p>
                   </div>
                   <div className="flex items-center gap-3 text-xs justify-start sm:justify-end">
                     <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 font-mono font-bold text-[11px] border border-emerald-500/20">
-                      Credits: +INR {selectedWalletCredits.toLocaleString()}
+                      Credits: +INR {selectedWalletCredits.toLocaleString('en-IN')}
                     </span>
                     <span className="px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-400 font-mono font-bold text-[11px] border border-rose-500/20">
-                      Debits: -INR {selectedWalletDebits.toLocaleString()}
+                      Debits: -INR {selectedWalletDebits.toLocaleString('en-IN')}
                     </span>
                   </div>
                 </div>
@@ -2578,7 +2594,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                               ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' 
                               : 'text-rose-300 bg-rose-500/20 border-rose-500/40 shadow-xs'
                           }`}>
-                            {isCredit ? '+' : '-'} INR {Number(t.amount || 0).toLocaleString()}
+                            {isCredit ? '+' : '-'} INR {Number(t.amount || 0).toLocaleString('en-IN')}
                           </span>
                           {currentUser?.role === 'admin' && (
                             <button
@@ -2626,7 +2642,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                       className="px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 font-extrabold text-[11px] transition cursor-pointer flex items-center gap-1.5 shrink-0"
                     >
                       <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
-                      <span>Settle Full Balance (-INR {selectedWallet.balance.toLocaleString()})</span>
+                      <span>Settle Full Balance (-INR {selectedWallet.balance.toLocaleString('en-IN')})</span>
                     </button>
                   )}
                 </div>
@@ -3352,9 +3368,9 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                               </span>
                             </div>
                             <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
-                              <span>Net: INR {Number(s.netBalance || 0).toLocaleString()}</span>
-                              <span className="text-emerald-400/80">Cr: +{Number(s.totalCredits || 0).toLocaleString()}</span>
-                              <span className="text-rose-400/80">Dr: -{Number(s.totalDebits || 0).toLocaleString()}</span>
+                              <span>Net: INR {Number(s.netBalance || 0).toLocaleString('en-IN')}</span>
+                              <span className="text-emerald-400/80">Cr: +{Number(s.totalCredits || 0).toLocaleString('en-IN')}</span>
+                              <span className="text-rose-400/80">Dr: -{Number(s.totalDebits || 0).toLocaleString('en-IN')}</span>
                               <span className="text-slate-500">• {new Date(s.timestamp).toLocaleString()}</span>
                             </div>
                           </div>
@@ -3547,14 +3563,17 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                   .sort((a, b) => a.minAmount - b.minAmount)
                   .map((s, i) => (
                     <p key={s.id || i}>
-                      • <strong>{s.label || `Slab ${i + 1}`}</strong> (≥ ₹{(Number(s.minAmount) || 0).toLocaleString()}):{' '}
+                      • <strong>{s.label || `Slab ${i + 1}`}</strong> (≥ ₹{(Number(s.minAmount) || 0).toLocaleString('en-IN')}):{' '}
                       <strong className="text-emerald-400">{s.percent}%</strong> →{' '}
                       <strong className="text-slate-100">
-                        ₹{Math.round(((Number(s.minAmount) || 0) * (Number(s.percent) || 0)) / 100).toLocaleString()} INR
+                        ₹{Math.round(((Number(s.minAmount) || 0) * (Number(s.percent) || 0)) / 100).toLocaleString('en-IN')} INR
                       </strong>{' '}
                       at milestone
                     </p>
                   ))}
+                <p className="pt-1.5 text-[11px] text-amber-300/90 font-semibold border-t border-slate-800/80">
+                  Joyce exception: ₹2,00,000 target · 1L (1% → ₹1,000), 2L (3% → ₹6,000), 3L (3% → ₹9,000), 4L (3% → ₹12,000), 5L (3% → ₹15,000), 6L (5% → ₹30,000), +6% per extra Lac after 6L. Milestone payouts trigger for everyone only on touching each target.
+                </p>
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-750">

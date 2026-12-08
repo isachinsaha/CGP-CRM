@@ -4798,7 +4798,13 @@ export async function reconcileWalletsFromLeads(): Promise<Wallet[]> {
   });
 
   await saveWallets(finalWallets, 'Non-destructive reconciliation from lead milestones');
-  return finalWallets;
+  try {
+    await syncActiveRevenueMilestones(true);
+    return await getWallets();
+  } catch (err: any) {
+    console.warn('[Revenue Auto-Credit] Post-reconcile milestone check skipped:', err?.message || err);
+    return finalWallets;
+  }
 }
 
 // --- IMMUTABLE AUDIT LEDGER & SNAPSHOT INTERFACES ---
@@ -6498,15 +6504,42 @@ export async function settleMonthlyTargetPayout(monthKey?: string, note?: string
 // AMOUNT-BASED REVENUE INCENTIVE SLABS & CGP OPERATIONS AUTO-SYNC
 // ==========================================
 
+function buildDefaultJoyceConfig(_baseSlabs: IncentiveSlab[]): {
+  username: string;
+  monthlyTargetAmount: number;
+  extraLacPercentAfterSix: number;
+  slabs: IncentiveSlab[];
+} {
+  return {
+    username: 'joyce',
+    monthlyTargetAmount: 200000,
+    extraLacPercentAfterSix: 6,
+    slabs: [
+      { id: 'joyce_slab_1l', label: '1 Lac Milestone', minAmount: 100000, percent: 1 },
+      { id: 'joyce_slab_2l', label: '2 Lac Target', minAmount: 200000, percent: 3 },
+      { id: 'joyce_slab_3l', label: '3 Lac Milestone', minAmount: 300000, percent: 3 },
+      { id: 'joyce_slab_4l', label: '4 Lac Slab', minAmount: 400000, percent: 3 },
+      { id: 'joyce_slab_5l', label: '5 Lac Slab', minAmount: 500000, percent: 3 },
+      { id: 'joyce_slab_6l', label: '6 Lac Slab', minAmount: 600000, percent: 5 }
+    ]
+  };
+}
+
 function getDefaultRevenueTargetSettings(): RevenueTargetSettings {
+  const baseSlabs: IncentiveSlab[] = [
+    { id: 'slab_2l', label: '2 Lac Milestone', minAmount: 200000, percent: 1 },
+    { id: 'slab_3l', label: '3 Lac Target', minAmount: 300000, percent: 3 },
+    { id: 'slab_4l', label: '4 Lac Slab', minAmount: 400000, percent: 3 },
+    { id: 'slab_5l', label: '5 Lac Slab', minAmount: 500000, percent: 3 },
+    { id: 'slab_6l', label: '6 Lac Slab', minAmount: 600000, percent: 5 }
+  ];
   return {
     defaultMonthlyTargetAmount: 300000,
-    slabs: [
-      { id: 'slab_2l', label: '2 Lac Milestone', minAmount: 200000, percent: 1 },
-      { id: 'slab_3l', label: '3 Lac Target', minAmount: 300000, percent: 3 }
-    ],
-    payoutMode: 'percent_of_achieved',
-    coordinatorConfigs: {},
+    slabs: baseSlabs,
+    payoutMode: 'percent_of_milestone',
+    coordinatorConfigs: {
+      joyce: buildDefaultJoyceConfig(baseSlabs)
+    },
     excludedCoordinators: [
       'admin', 'test', 'safety-status', 'nishant', 'sachinsaha', 'sachin',
       'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen'
@@ -6534,12 +6567,44 @@ function sanitizeSlabs(slabsInput: any): IncentiveSlab[] {
   return cleaned.length > 0 ? cleaned : getDefaultRevenueTargetSettings().slabs;
 }
 
+function applyJoyceHalfTimeConfig(settings: RevenueTargetSettings): RevenueTargetSettings {
+  const existingConfigs = (settings.coordinatorConfigs && typeof settings.coordinatorConfigs === 'object')
+    ? { ...settings.coordinatorConfigs }
+    : {};
+  const joyceCfg = existingConfigs.joyce;
+  const needsJoyceUpdate =
+    !joyceCfg ||
+    Number(joyceCfg.monthlyTargetAmount) !== 200000 ||
+    !Array.isArray(joyceCfg.slabs) ||
+    joyceCfg.slabs.length === 0 ||
+    Number(joyceCfg.extraLacPercentAfterSix) !== 6 ||
+    !joyceCfg.slabs.some(s => Number(s.minAmount) === 100000 && Number(s.percent) === 1) ||
+    joyceCfg.slabs.some(s => Number(s.minAmount) === 200000 && (Number(s.percent) === 1 || Number(s.percent) === 4.5)) ||
+    joyceCfg.slabs.some(s => Number(s.minAmount) === 300000 && Number(s.percent) === 3.5);
+
+  if (needsJoyceUpdate) {
+    existingConfigs.joyce = buildDefaultJoyceConfig(settings.slabs);
+  } else {
+    existingConfigs.joyce = {
+      username: 'joyce',
+      monthlyTargetAmount: 200000,
+      extraLacPercentAfterSix: 6,
+      slabs: sanitizeSlabs(joyceCfg.slabs)
+    };
+  }
+  return {
+    ...settings,
+    payoutMode: 'percent_of_milestone',
+    coordinatorConfigs: existingConfigs
+  };
+}
+
 let revenueTargetSettingsInFlight: Promise<RevenueTargetSettings> | null = null;
 
 export async function getRevenueTargetSettings(): Promise<RevenueTargetSettings> {
   const defaults = getDefaultRevenueTargetSettings();
   if (dbCache.revenue_target && (Date.now() - dbCache.revenue_target.timestamp < CACHE_TTL_MS)) {
-    return dbCache.revenue_target.data;
+    return applyJoyceHalfTimeConfig(dbCache.revenue_target.data);
   }
 
   if (revenueTargetSettingsInFlight) {
@@ -6552,10 +6617,10 @@ export async function getRevenueTargetSettings(): Promise<RevenueTargetSettings>
         const docSnap = await runWithTimeout(getDoc(doc(db, 'settings', 'revenue_incentive_slabs')), 25000);
         if (docSnap.exists()) {
           const data = docSnap.data();
-          const settings: RevenueTargetSettings = {
+          const settings = applyJoyceHalfTimeConfig({
             defaultMonthlyTargetAmount: Number(data.defaultMonthlyTargetAmount) > 0 ? Number(data.defaultMonthlyTargetAmount) : defaults.defaultMonthlyTargetAmount,
             slabs: sanitizeSlabs(data.slabs),
-            payoutMode: data.payoutMode === 'percent_of_milestone' ? 'percent_of_milestone' : 'percent_of_achieved',
+            payoutMode: 'percent_of_milestone',
             coordinatorConfigs: (data.coordinatorConfigs && typeof data.coordinatorConfigs === 'object') ? data.coordinatorConfigs : {},
             excludedCoordinators: Array.from(new Set([
               ...defaults.excludedCoordinators,
@@ -6568,9 +6633,22 @@ export async function getRevenueTargetSettings(): Promise<RevenueTargetSettings>
             ])),
             disableLegacyPerCandidateCredits: data.disableLegacyPerCandidateCredits !== false,
             updatedAt: data.updatedAt || new Date().toISOString()
-          };
+          });
           dbCache.revenue_target = { data: settings, timestamp: Date.now() };
           safeWriteJsonSync(REVENUE_TARGET_FILE, settings);
+          // Sync cloud document cleanly if Joyce slabs or payoutMode were upgraded
+          const rawJoyce = data.coordinatorConfigs?.joyce;
+          const cloudNeedsSync =
+            data.payoutMode !== 'percent_of_milestone' ||
+            Number(rawJoyce?.extraLacPercentAfterSix) !== 6 ||
+            !Array.isArray(rawJoyce?.slabs) ||
+            !rawJoyce.slabs.some((s: any) => Number(s?.minAmount) === 100000) ||
+            rawJoyce.slabs.some((s: any) => Number(s?.minAmount) === 200000 && Number(s?.percent) !== 3);
+          if (cloudNeedsSync && db) {
+            setDoc(doc(db, 'settings', 'revenue_incentive_slabs'), cleanForFirestore(settings)).catch((e: any) => {
+              console.warn('[Firestore] Background sync for upgraded revenue_incentive_slabs failed:', e?.message || e);
+            });
+          }
           return settings;
         }
       } catch (err: any) {
@@ -6579,17 +6657,18 @@ export async function getRevenueTargetSettings(): Promise<RevenueTargetSettings>
       }
     }
 
-    const localSettings = safeReadJsonSync<RevenueTargetSettings>(REVENUE_TARGET_FILE, defaults);
-    localSettings.slabs = sanitizeSlabs(localSettings.slabs);
-    localSettings.excludedCoordinators = Array.from(new Set([
+    const rawLocal = safeReadJsonSync<RevenueTargetSettings>(REVENUE_TARGET_FILE, defaults);
+    rawLocal.slabs = sanitizeSlabs(rawLocal.slabs);
+    rawLocal.excludedCoordinators = Array.from(new Set([
       ...defaults.excludedCoordinators,
-      ...(Array.isArray(localSettings.excludedCoordinators) ? localSettings.excludedCoordinators.map(x => normalizeCoordUsername(x)).filter(Boolean) : [])
+      ...(Array.isArray(rawLocal.excludedCoordinators) ? rawLocal.excludedCoordinators.map(x => normalizeCoordUsername(x)).filter(Boolean) : [])
     ]));
-    localSettings.eligibleEnrollmentFromDate = normalizeIsoDateString(localSettings.eligibleEnrollmentFromDate) || defaults.eligibleEnrollmentFromDate;
-    localSettings.eligibleCandidateExceptions = Array.from(new Set([
+    rawLocal.eligibleEnrollmentFromDate = normalizeIsoDateString(rawLocal.eligibleEnrollmentFromDate) || defaults.eligibleEnrollmentFromDate;
+    rawLocal.eligibleCandidateExceptions = Array.from(new Set([
       ...(defaults.eligibleCandidateExceptions || []),
-      ...(Array.isArray(localSettings.eligibleCandidateExceptions) ? localSettings.eligibleCandidateExceptions.map(x => String(x || '').trim()).filter(Boolean) : [])
+      ...(Array.isArray(rawLocal.eligibleCandidateExceptions) ? rawLocal.eligibleCandidateExceptions.map(x => String(x || '').trim()).filter(Boolean) : [])
     ]));
+    const localSettings = applyJoyceHalfTimeConfig(rawLocal);
     dbCache.revenue_target = { data: localSettings, timestamp: Date.now() };
     return localSettings;
   })();
@@ -6615,20 +6694,17 @@ export async function saveRevenueTargetSettings(input: Partial<RevenueTargetSett
           cleanedConfigs[cleanU] = {
             username: cleanU,
             monthlyTargetAmount: amt,
+            ...(Number((v as any).extraLacPercentAfterSix) > 0 ? { extraLacPercentAfterSix: Number((v as any).extraLacPercentAfterSix) } : {}),
             ...(Array.isArray(v.slabs) && v.slabs.length > 0 ? { slabs: sanitizeSlabs(v.slabs) } : {})
           };
         }
       }
     }
 
-    const updated: RevenueTargetSettings = {
+    const updated = applyJoyceHalfTimeConfig({
       defaultMonthlyTargetAmount: Number(input.defaultMonthlyTargetAmount) > 0 ? Number(input.defaultMonthlyTargetAmount) : current.defaultMonthlyTargetAmount,
       slabs: input.slabs ? sanitizeSlabs(input.slabs) : sanitizeSlabs(current.slabs),
-      payoutMode: input.payoutMode === 'percent_of_milestone'
-        ? 'percent_of_milestone'
-        : input.payoutMode === 'percent_of_achieved'
-          ? 'percent_of_achieved'
-          : current.payoutMode,
+      payoutMode: 'percent_of_milestone',
       coordinatorConfigs: cleanedConfigs,
       excludedCoordinators: Array.isArray(input.excludedCoordinators) ? input.excludedCoordinators.map(x => normalizeCoordUsername(x)) : current.excludedCoordinators,
       eligibleEnrollmentFromDate: normalizeIsoDateString(input.eligibleEnrollmentFromDate) || current.eligibleEnrollmentFromDate || '2026-12-01',
@@ -6639,7 +6715,7 @@ export async function saveRevenueTargetSettings(input: Partial<RevenueTargetSett
         ? Boolean(input.disableLegacyPerCandidateCredits)
         : current.disableLegacyPerCandidateCredits,
       updatedAt: new Date().toISOString()
-    };
+    });
 
     dbCache.revenue_target = { data: updated, timestamp: Date.now() };
     safeWriteJsonSync(REVENUE_TARGET_FILE, updated);
@@ -6653,6 +6729,8 @@ export async function saveRevenueTargetSettings(input: Partial<RevenueTargetSett
       );
     }
 
+    lastMilestoneSyncOpsAt = null;
+    lastMilestoneSyncTime = 0;
     return updated;
   });
 }
@@ -6833,23 +6911,50 @@ export async function getRevenueTargetSummary(
       ? Math.min(100, Math.round((achievedAmount / monthlyTargetAmount) * 100))
       : 100;
 
+    const extraLacPct = Number(overrideCfg?.extraLacPercentAfterSix || 0);
+    const highestBaseSlab = coordSlabs[coordSlabs.length - 1] || null;
+
     let activeSlab: IncentiveSlab | null = null;
     for (const s of coordSlabs) {
       if (achievedAmount >= s.minAmount) {
         activeSlab = s;
       }
     }
-    const nextSlabRaw = coordSlabs.find(s => s.minAmount > achievedAmount) || null;
+
+    // Milestone-touch rule for EVERYONE: incentive percentage pays strictly on reaching the slab threshold
+    // (e.g., ₹2,99,999 receives 2 Lac payout, not 3% of ₹2,99,999 until ₹3,00,000 is touched).
+    let earnedIncentiveAmount = activeSlab
+      ? Math.round((activeSlab.minAmount * activeSlab.percent) / 100)
+      : 0;
+
+    let nextSlabRaw = coordSlabs.find(s => s.minAmount > achievedAmount) || null;
+    if (extraLacPct > 0 && highestBaseSlab && achievedAmount >= highestBaseSlab.minAmount) {
+      const extraBaseThreshold = Math.max(600000, highestBaseSlab.minAmount);
+      const extraFullLacs = Math.max(0, Math.floor((achievedAmount - extraBaseThreshold) / 100000));
+      if (extraFullLacs > 0) {
+        const currentMilestoneAmt = extraBaseThreshold + extraFullLacs * 100000;
+        const currentLacNum = Math.round(currentMilestoneAmt / 100000);
+        earnedIncentiveAmount += extraFullLacs * Math.round((100000 * extraLacPct) / 100);
+        activeSlab = {
+          id: `${u}_slab_${currentLacNum}l`,
+          label: `${currentLacNum} Lac (+${extraLacPct}% Extra)`,
+          minAmount: currentMilestoneAmt,
+          percent: extraLacPct
+        };
+      }
+      const nextExtraMilestoneAmt = extraBaseThreshold + (extraFullLacs + 1) * 100000;
+      const nextLacNum = Math.round(nextExtraMilestoneAmt / 100000);
+      nextSlabRaw = {
+        id: `${u}_slab_${nextLacNum}l`,
+        label: `${nextLacNum} Lac (+${extraLacPct}% Extra Lac)`,
+        minAmount: nextExtraMilestoneAmt,
+        percent: extraLacPct
+      };
+    }
+
     const nextSlab = nextSlabRaw
       ? { ...nextSlabRaw, amountRemaining: Math.max(0, nextSlabRaw.minAmount - achievedAmount) }
       : null;
-
-    let earnedIncentiveAmount = 0;
-    if (activeSlab) {
-      earnedIncentiveAmount = settings.payoutMode === 'percent_of_milestone'
-        ? Math.round((activeSlab.minAmount * activeSlab.percent) / 100)
-        : Math.round((achievedAmount * activeSlab.percent) / 100);
-    }
 
     // Check wallet settlements for this month + coordinator
     const settlementKey = `monthly_rev_${effectiveMonthKey}_${u}`;
@@ -6869,6 +6974,7 @@ export async function getRevenueTargetSummary(
       role: meta.role,
       monthlyTargetAmount,
       slabs: coordSlabs,
+      ...(extraLacPct > 0 ? { extraLacPercentAfterSix: extraLacPct } : {}),
       achievedAmount,
       pendingToTargetAmount,
       scheduledPendingAmount,
@@ -7000,6 +7106,62 @@ async function autoSettleReachedMilestones(
 
   autoSettleMilestoneLock = autoSettleMilestoneLock.then(runTask, runTask);
   await autoSettleMilestoneLock;
+}
+
+let lastMilestoneSyncOpsAt: string | null = null;
+let lastMilestoneSyncTime = 0;
+let syncActiveMilestonesInFlight: Promise<void> | null = null;
+
+export async function syncActiveRevenueMilestones(forceOpsRefresh = false): Promise<void> {
+  if (syncActiveMilestonesInFlight) {
+    return syncActiveMilestonesInFlight;
+  }
+
+  syncActiveMilestonesInFlight = (async () => {
+    startOpsPaymentsRealtimeListener();
+    const [settings, opsResult] = await Promise.all([
+      getRevenueTargetSettings(),
+      getOpsPaymentEntries(forceOpsRefresh)
+    ]);
+
+    const currentOpsAt = opsResult.syncedAt || null;
+    if (
+      !forceOpsRefresh &&
+      lastMilestoneSyncOpsAt &&
+      currentOpsAt &&
+      lastMilestoneSyncOpsAt === currentOpsAt &&
+      Date.now() - lastMilestoneSyncTime < 5000
+    ) {
+      return;
+    }
+
+    const cutoffMonth = (normalizeIsoDateString(settings.eligibleEnrollmentFromDate) || '2026-12-01').slice(0, 7);
+    const now = new Date();
+    const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+    const eligiblePaidMonths = new Set<string>([currentMonthKey]);
+    for (const entry of opsResult.entries) {
+      if (entry.status !== 'Paid') continue;
+      if (!isEligibleEntryForNewIncentive(entry, settings)) continue;
+      if (entry.monthKey && /^\d{4}-\d{2}$/.test(entry.monthKey) && entry.monthKey >= cutoffMonth) {
+        eligiblePaidMonths.add(entry.monthKey);
+      }
+    }
+
+    const monthsToSync = Array.from(eligiblePaidMonths).sort();
+    for (const mKey of monthsToSync) {
+      await getRevenueTargetSummary(mKey, { forceOpsRefresh: false });
+    }
+
+    lastMilestoneSyncOpsAt = currentOpsAt || String(Date.now());
+    lastMilestoneSyncTime = Date.now();
+  })();
+
+  try {
+    await syncActiveMilestonesInFlight;
+  } finally {
+    syncActiveMilestonesInFlight = null;
+  }
 }
 
 export async function settleRevenueIncentivePayout(

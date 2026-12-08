@@ -66,6 +66,7 @@ import {
   saveRevenueTargetSettings,
   getRevenueTargetSummary,
   settleRevenueIncentivePayout,
+  syncActiveRevenueMilestones,
   createFullDatabaseBackup,
   generateFullXLSXBuffer,
   executeScheduledFullBackup,
@@ -2068,6 +2069,11 @@ app.delete('/api/coordinators/:id', async (req, res) => {
 // GET /api/wallets
 app.get('/api/wallets', async (req, res) => {
   try {
+    try {
+      await syncActiveRevenueMilestones();
+    } catch (syncErr: any) {
+      console.warn('[Revenue Auto-Credit] Pre-wallet sync skipped:', syncErr?.message || syncErr);
+    }
     const wallets = await getWallets();
     res.json(wallets);
   } catch (err) {
@@ -2157,6 +2163,11 @@ app.post('/api/wallets/reconcile', async (req, res) => {
 app.get('/api/wallets/:username', async (req, res) => {
   try {
     const { username } = req.params;
+    try {
+      await syncActiveRevenueMilestones();
+    } catch (syncErr: any) {
+      console.warn('[Revenue Auto-Credit] Pre-single-wallet sync skipped:', syncErr?.message || syncErr);
+    }
     const wallet = await getWalletByUsername(username);
     res.json(wallet);
   } catch (err) {
@@ -9537,7 +9548,7 @@ async function startServer() {
     onOpsPaymentsUpdated(() => {
       if (opsAutoSettleTimer) clearTimeout(opsAutoSettleTimer);
       opsAutoSettleTimer = setTimeout(() => {
-        getRevenueTargetSummary(undefined, { forceOpsRefresh: false }).catch((err) => {
+        syncActiveRevenueMilestones(false).catch((err) => {
           console.warn('[Revenue Auto-Credit] Background milestone check skipped:', err?.message || err);
         });
       }, 2500);

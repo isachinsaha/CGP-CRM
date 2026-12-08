@@ -919,7 +919,7 @@ export default function LeadBoard({
                     <div className="relative z-10 flex items-baseline justify-between gap-2 mt-3 2xl:mt-3.5 w-full">
                       <div className="flex items-baseline gap-2 min-w-0">
                         <span className="text-[1.65rem] 2xl:text-[1.875rem] font-extrabold font-display tracking-[0.04em] tabular-nums leading-none text-slate-100">
-                          {colLeads.length.toLocaleString()}
+                          {colLeads.length.toLocaleString('en-IN')}
                         </span>
                         <span className="text-xs font-medium tracking-wide text-slate-400">
                           {colLeads.length === 1 ? 'lead' : 'leads'}
