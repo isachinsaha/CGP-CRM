@@ -46,7 +46,7 @@ import MediaLibrary from './components/MediaLibrary.tsx';
 import { DuplicateManagerModal } from './components/DuplicateManagerModal.tsx';
 import { AiSentinelModal } from './components/AiSentinelModal.tsx';
 import { FloatingAiAssistant } from './components/FloatingAiAssistant.tsx';
-import TargetSummaryPopup from './components/TargetSummaryPopup.tsx';
+import MonthlyTargetModal, { TeamMemberTarget } from './components/MonthlyTargetModal.tsx';
 
 // Import local assets
 
@@ -257,6 +257,28 @@ export default function App() {
     totalTarget: number;
   } | null>(null);
   const [isTargetPopupOpen, setIsTargetPopupOpen] = useState(false);
+
+  const monthlyTargetMembers: TeamMemberTarget[] = useMemo(
+    () =>
+      (targetPopupData?.coordinators || [])
+        .filter((c) => {
+          const norm = c.username.trim().toLowerCase();
+          const roleUpper = String(c.role || '').trim().toUpperCase();
+          return norm !== 'bishwo' && roleUpper !== 'BDM';
+        })
+        .map((c) => ({
+          id: c.username,
+          name: c.displayName,
+          collected: Number(c.achievedAmount) || 0,
+          target: Number(c.monthlyTargetAmount) || 0,
+          role: c.role,
+          isSelf:
+            Boolean(targetPopupData?.currentCoordUsername) &&
+            c.username.trim().toLowerCase() ===
+              targetPopupData?.currentCoordUsername?.trim().toLowerCase(),
+        })),
+    [targetPopupData]
+  );
 
   // Auto welcome greeting + individual coordinator target popup on login or refresh
   useEffect(() => {
@@ -2455,15 +2477,15 @@ export default function App() {
       )}
 
       {/* Coordinator Login / Refresh Team Monthly Target Popup */}
-      <TargetSummaryPopup
-        isOpen={isTargetPopupOpen}
+      <MonthlyTargetModal
+        isOpen={isTargetPopupOpen && monthlyTargetMembers.length > 0}
         monthLabel={targetPopupData?.monthLabel || ''}
-        coordinators={targetPopupData?.coordinators || []}
-        currentCoordUsername={targetPopupData?.currentCoordUsername || null}
-        totalAchieved={targetPopupData?.totalAchieved || 0}
-        totalTarget={targetPopupData?.totalTarget || 0}
+        members={monthlyTargetMembers}
         onClose={() => setIsTargetPopupOpen(false)}
-        onOpenWallet={() => setActiveTab('wallet')}
+        onOpenFullTracker={() => {
+          setIsTargetPopupOpen(false);
+          setActiveTab('wallet');
+        }}
       />
 
     </div>

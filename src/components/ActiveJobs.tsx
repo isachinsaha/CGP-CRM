@@ -2004,36 +2004,86 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
 
                         {/* Milestone Bracket Cards Below the Break Lines (Clear, Large, Supports 7-8+ Slabs) */}
                         <div className="space-y-2">
-                          <span className="text-xs font-black uppercase tracking-wider text-slate-200 block">
-                            Configured Milestone Slabs ({sortedSlabs.length}{displayedCoord.extraLacPercentAfterSix ? ' + Extra' : ''})
-                          </span>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-black uppercase tracking-wider text-slate-200">
+                              Configured Milestone Slabs ({sortedSlabs.length}{displayedCoord.extraLacPercentAfterSix ? ' + Extra' : ''})
+                            </span>
+                            {isAdminUser && ['telecaller', 'coordinator', 'tl', 'manager'].includes(String(displayedCoord.role || '').trim().toLowerCase()) && (
+                              <span className="text-[11px] font-mono font-bold text-cyan-300">
+                                Digital Marketer (Sachin) Auto-Credit: 50% of earned milestone
+                                {displayedCoord.settledAmount > 0 ? ` (₹${Math.round(displayedCoord.settledAmount * 0.5).toLocaleString('en-IN')})` : ''}
+                              </span>
+                            )}
+                          </div>
                           <div className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-nowrap gap-2">
                             {sortedSlabs.map((s) => {
                               const hit = displayedCoord.achievedAmount >= s.minAmount;
+                              const isCurrentActiveSlab =
+                                Boolean(displayedCoord.activeSlab) &&
+                                (displayedCoord.activeSlab!.id === s.id ||
+                                  (displayedCoord.activeSlab!.minAmount === s.minAmount &&
+                                    displayedCoord.activeSlab!.percent === s.percent));
+                              const isSuperseded = hit && !isCurrentActiveSlab;
                               const milestonePayout = Math.round((s.minAmount * s.percent) / 100);
                               return (
                                 <div
                                   key={s.id}
-                                  title={`${s.label}: ₹${s.minAmount.toLocaleString('en-IN')} → ${s.percent}% (₹${milestonePayout.toLocaleString('en-IN')})`}
+                                  title={
+                                    isCurrentActiveSlab
+                                      ? `Active Highest Slab — ${s.label}: ₹${s.minAmount.toLocaleString('en-IN')} → ${s.percent}% (₹${milestonePayout.toLocaleString('en-IN')} total)`
+                                      : isSuperseded
+                                        ? `${s.label} passed (replaced by higher ${displayedCoord.activeSlab?.percent}% slab — non-cumulative)`
+                                        : `${s.label}: ₹${s.minAmount.toLocaleString('en-IN')} → ${s.percent}% (₹${milestonePayout.toLocaleString('en-IN')})`
+                                  }
                                   className={`min-w-0 md:flex-1 overflow-hidden px-2.5 py-2 rounded-xl flex flex-col gap-0.5 ${
-                                    hit
-                                      ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
-                                      : 'bg-slate-900/75 border border-slate-800/80 text-slate-200'
+                                    isCurrentActiveSlab
+                                      ? 'bg-emerald-500/20 border border-emerald-400/70 ring-1 ring-emerald-400/35 text-emerald-200'
+                                      : isSuperseded
+                                        ? 'bg-slate-900/50 border border-slate-700/70 text-slate-400'
+                                        : 'bg-slate-900/75 border border-slate-800/80 text-slate-200'
                                   }`}
                                 >
                                   <div className="flex items-center justify-between gap-1.5 min-w-0">
-                                    <span className={`min-w-0 truncate text-xs font-black ${hit ? 'text-emerald-300' : 'text-white'}`}>
-                                      {hit ? '✓ ' : ''}
+                                    <span
+                                      className={`min-w-0 truncate text-xs font-black ${
+                                        isCurrentActiveSlab
+                                          ? 'text-emerald-300'
+                                          : isSuperseded
+                                            ? 'text-slate-400 line-through decoration-slate-500/70'
+                                            : 'text-white'
+                                      }`}
+                                    >
+                                      {isCurrentActiveSlab ? '● ' : hit ? '✓ ' : ''}
                                       {s.label}
                                     </span>
-                                    <span className={`shrink-0 text-xs font-black font-mono ${hit ? 'text-emerald-300' : 'text-amber-300'}`}>
+                                    <span
+                                      className={`shrink-0 text-xs font-black font-mono ${
+                                        isCurrentActiveSlab
+                                          ? 'text-emerald-300'
+                                          : isSuperseded
+                                            ? 'text-slate-400'
+                                            : 'text-amber-300'
+                                      }`}
+                                    >
                                       {s.percent}%
                                     </span>
                                   </div>
-                                  <div className="flex items-center gap-1 flex-wrap text-[11px] xl:text-xs font-extrabold font-mono text-slate-200 leading-tight">
+                                  <div
+                                    className={`flex items-center gap-1 flex-wrap text-[11px] xl:text-xs font-extrabold font-mono leading-tight ${
+                                      isSuperseded ? 'text-slate-500' : 'text-slate-200'
+                                    }`}
+                                  >
                                     <span>₹{s.minAmount.toLocaleString('en-IN')}</span>
                                     <span>→</span>
-                                    <span className={hit ? 'text-emerald-300' : 'text-indigo-300'}>
+                                    <span
+                                      className={
+                                        isCurrentActiveSlab
+                                          ? 'text-emerald-300'
+                                          : isSuperseded
+                                            ? 'text-slate-400'
+                                            : 'text-indigo-300'
+                                      }
+                                    >
                                       ₹{milestonePayout.toLocaleString('en-IN')}
                                     </span>
                                   </div>
@@ -3572,7 +3622,7 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                     </p>
                   ))}
                 <p className="pt-1.5 text-[11px] text-amber-300/90 font-semibold border-t border-slate-800/80">
-                  Joyce exception: ₹2,00,000 target · 1L (1% → ₹1,000), 2L (3% → ₹6,000), 3L (3% → ₹9,000), 4L (3% → ₹12,000), 5L (3% → ₹15,000), 6L (5% → ₹30,000), +6% per extra Lac after 6L. Milestone payouts trigger for everyone only on touching each target.
+                  Highest slab only (non-cumulative): Moving from 1% to 3% or 5% pays only that highest slab % (prior lower-slab credits are topped up only by the difference, never stacked 1% + 3% + 5%). Joyce exception: ₹2,00,000 target · 1L (1% → ₹1,000), 2L (3% → ₹6,000), 3L (3% → ₹9,000), 4L (3% → ₹12,000), 5L (3% → ₹15,000), 6L (5% → ₹30,000), +6% per extra Lac after 6L.
                 </p>
               </div>
 

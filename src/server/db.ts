@@ -7021,11 +7021,21 @@ export async function getRevenueTargetSummary(
     { achievedAmount: 0, targetAmount: 0, pendingToTargetAmount: 0, earnedIncentiveAmount: 0, scheduledPendingAmount: 0 }
   );
 
-  // Auto-credit reached 2L / 3L / configured milestone slabs directly to Coordinators Ledgers (idempotent)
+  // Auto-credit reached milestone slabs directly to Coordinators Ledgers & 50% Digital Marketer override to Sachin (idempotent)
   if (!options?.skipAutoSettle) {
-    const needsAutoCredit = coordProgressList.some(
-      c => c.earnedIncentiveAmount > 0 && c.activeSlab && c.earnedIncentiveAmount > c.settledAmount
-    );
+    const sachinWalletSnapshot = wallets.find(w => w.username.toLowerCase() === 'sachinsaha');
+    const needsAutoCredit = coordProgressList.some((c) => {
+      if (!(c.earnedIncentiveAmount > 0 && c.activeSlab)) return false;
+      if (c.earnedIncentiveAmount > c.settledAmount) return true;
+      if (!isEligibleForSachinMilestoneOverride(c) || c.settledAmount <= 0) return false;
+      const expectedSachin = Math.round(Math.min(c.earnedIncentiveAmount, c.settledAmount) * 0.5);
+      if (expectedSachin <= 0) return false;
+      const sachinOverrideKey = `monthly_rev_override_${effectiveMonthKey}_${c.username}_sachinsaha`;
+      const sachinPaid = (sachinWalletSnapshot?.transactions || [])
+        .filter(t => t.type === 'credit' && t.leadId === sachinOverrideKey)
+        .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      return sachinPaid < expectedSachin;
+    });
     if (needsAutoCredit) {
       await autoSettleReachedMilestones(coordProgressList, effectiveMonthKey, monthLabel);
     }
@@ -7046,6 +7056,71 @@ export async function getRevenueTargetSummary(
   };
 }
 
+function isEligibleForSachinMilestoneOverride(c: { username: string; role?: string }): boolean {
+  const cleanU = normalizeCoordUsername(c.username);
+  if (!cleanU || cleanU === 'sachinsaha' || cleanU === 'admin' || cleanU === 'test' || cleanU === 'nishant') {
+    return false;
+  }
+  const roleLower = String(c.role || '').trim().toLowerCase();
+  return (
+    roleLower === 'telecaller' ||
+    roleLower === 'coordinator' ||
+    roleLower === 'tl' ||
+    roleLower === 'manager'
+  );
+}
+
+async function syncSachinMilestoneOverrideForCoordinator(
+  c: CoordinatorRevenueProgress,
+  monthKey: string,
+  monthLabel: string,
+  deletedTxIds: Set<string>,
+  note?: string
+): Promise<number> {
+  if (!isEligibleForSachinMilestoneOverride(c)) return 0;
+  if (!c.activeSlab || c.earnedIncentiveAmount <= 0) return 0;
+
+  const baseSettledAmount = Math.min(c.earnedIncentiveAmount, Number(c.settledAmount) || 0);
+  if (baseSettledAmount <= 0) return 0;
+
+  const expectedSachinAmount = Math.round(baseSettledAmount * 0.5);
+  if (expectedSachinAmount <= 0) return 0;
+
+  const sachinOverrideKey = `monthly_rev_override_${monthKey}_${c.username}_sachinsaha`;
+  const sachinTxId = toSafeFirestoreDocId(`tx_rev_override_${monthKey}_${c.username}_${expectedSachinAmount}_sachinsaha`);
+  if (deletedTxIds.has(sachinTxId)) return 0;
+
+  const freshSachinWallet = await getWalletByUsername('sachinsaha', true);
+  const liveSachinTxs = (freshSachinWallet?.transactions || []).filter(
+    t => t.type === 'credit' && t.leadId === sachinOverrideKey
+  );
+  const liveSachinSettled = liveSachinTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const sachinDelta = expectedSachinAmount - liveSachinSettled;
+
+  if (sachinDelta <= 0) return 0;
+
+  const roleTag = c.role ? ` [${c.role}]` : '';
+  const overrideDesc = `${c.displayName}${roleTag} — ${c.activeSlab.label} (INR ${expectedSachinAmount.toLocaleString('en-IN')} = 50% of INR ${baseSettledAmount.toLocaleString('en-IN')})`;
+  const reason = liveSachinSettled > 0
+    ? `Digital Marketer 50% Milestone Override Top-up (${monthLabel}): ${overrideDesc} minus prior INR ${liveSachinSettled.toLocaleString('en-IN')}${note ? ` | ${note}` : ''}`
+    : `Digital Marketer 50% Milestone Override (${monthLabel}): ${overrideDesc}${note ? ` | ${note}` : ''}`;
+
+  await addWalletTransaction(
+    'sachinsaha',
+    'credit',
+    sachinDelta,
+    reason,
+    sachinOverrideKey,
+    {
+      txId: sachinTxId,
+      reasonDetails: `50% Digital Marketer milestone override on ${c.displayName}'s ${c.activeSlab.label} incentive`
+    }
+  );
+
+  console.log(`[Revenue Auto-Credit] Credited INR ${sachinDelta} (50% DM Override) to @sachinsaha on @${c.username}'s ${c.activeSlab.label} in ${monthLabel}`);
+  return sachinDelta;
+}
+
 let autoSettleMilestoneLock: Promise<void> = Promise.resolve();
 
 async function autoSettleReachedMilestones(
@@ -7056,48 +7131,61 @@ async function autoSettleReachedMilestones(
   const runTask = async () => {
     const tombstones = await getWalletTombstones();
     const deletedTxIds = new Set(tombstones.map(t => t.txId).filter(Boolean));
+    const sachinWalletCache = await getWalletByUsername('sachinsaha', true);
 
     for (const c of coordProgressList) {
       if (c.earnedIncentiveAmount <= 0 || !c.activeSlab) continue;
-      if (c.settledAmount >= c.earnedIncentiveAmount) continue;
 
       const settlementKey = `monthly_rev_${monthKey}_${c.username}`;
       const txId = toSafeFirestoreDocId(`tx_rev_${monthKey}_${c.username}_${c.earnedIncentiveAmount}`);
-      if (deletedTxIds.has(txId)) continue;
+
+      const expectedSachinForC = isEligibleForSachinMilestoneOverride(c)
+        ? Math.round(c.earnedIncentiveAmount * 0.5)
+        : 0;
+      const sachinOverrideKey = `monthly_rev_override_${monthKey}_${c.username}_sachinsaha`;
+      const cachedSachinPaid = (sachinWalletCache?.transactions || [])
+        .filter(t => t.type === 'credit' && t.leadId === sachinOverrideKey)
+        .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+
+      if (c.settledAmount >= c.earnedIncentiveAmount && cachedSachinPaid >= expectedSachinForC) {
+        continue;
+      }
 
       try {
-        const freshWallet = await getWalletByUsername(c.username, true);
-        const liveSettledTxs = (freshWallet?.transactions || []).filter(
-          t => t.type === 'credit' && t.leadId === settlementKey
-        );
-        const liveSettledAmount = liveSettledTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-        const deltaNeeded = c.earnedIncentiveAmount - liveSettledAmount;
-
-        if (deltaNeeded <= 0) {
+        if (c.settledAmount < c.earnedIncentiveAmount) {
+          const freshWallet = await getWalletByUsername(c.username, true);
+          const liveSettledTxs = (freshWallet?.transactions || []).filter(
+            t => t.type === 'credit' && t.leadId === settlementKey
+          );
+          const liveSettledAmount = liveSettledTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
           c.settledAmount = liveSettledAmount;
           c.isSettledForMonth = liveSettledAmount >= c.earnedIncentiveAmount;
           c.settledAt = liveSettledTxs[0]?.timestamp || c.settledAt || null;
-          continue;
+
+          const deltaNeeded = c.earnedIncentiveAmount - liveSettledAmount;
+          if (deltaNeeded > 0 && !deletedTxIds.has(txId)) {
+            const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
+            const reason = liveSettledAmount > 0
+              ? `Monthly Revenue Incentive Auto-Credit Top-up (${monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${liveSettledAmount.toLocaleString('en-IN')}`
+              : `Monthly Revenue Milestone Auto-Credit (${monthLabel}): ${slabDesc}`;
+
+            await addWalletTransaction(
+              c.username,
+              'credit',
+              deltaNeeded,
+              reason,
+              settlementKey,
+              { txId, reasonDetails: 'Auto-credited revenue milestone incentive to coordinator ledger' }
+            );
+
+            c.settledAmount = liveSettledAmount + deltaNeeded;
+            c.isSettledForMonth = c.settledAmount >= c.earnedIncentiveAmount;
+            c.settledAt = new Date().toISOString();
+            console.log(`[Revenue Auto-Credit] Credited INR ${deltaNeeded} to @${c.username} (${c.activeSlab.label} in ${monthLabel})`);
+          }
         }
 
-        const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
-        const reason = liveSettledAmount > 0
-          ? `Monthly Revenue Incentive Auto-Credit Top-up (${monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${liveSettledAmount.toLocaleString('en-IN')}`
-          : `Monthly Revenue Milestone Auto-Credit (${monthLabel}): ${slabDesc}`;
-
-        await addWalletTransaction(
-          c.username,
-          'credit',
-          deltaNeeded,
-          reason,
-          settlementKey,
-          { txId, reasonDetails: 'Auto-credited revenue milestone incentive to coordinator ledger' }
-        );
-
-        c.settledAmount = liveSettledAmount + deltaNeeded;
-        c.isSettledForMonth = c.settledAmount >= c.earnedIncentiveAmount;
-        c.settledAt = new Date().toISOString();
-        console.log(`[Revenue Auto-Credit] Credited INR ${deltaNeeded} to @${c.username} (${c.activeSlab.label} in ${monthLabel})`);
+        await syncSachinMilestoneOverrideForCoordinator(c, monthKey, monthLabel, deletedTxIds);
       } catch (err: any) {
         console.warn(`[Revenue Auto-Credit] Could not auto-credit @${c.username}:`, err?.message || err);
       }
@@ -7182,35 +7270,54 @@ export async function settleRevenueIncentivePayout(
     skipAutoSettle: true
   });
 
+  const tombstones = await getWalletTombstones();
+  const deletedTxIds = new Set(tombstones.map(t => t.txId).filter(Boolean));
   const credited: Array<{ username: string; amount: number; achievedAmount: number; slabLabel: string }> = [];
 
   for (const c of summary.coordinators) {
     if (c.earnedIncentiveAmount <= 0 || !c.activeSlab) continue;
     const deltaNeeded = c.earnedIncentiveAmount - c.settledAmount;
-    if (deltaNeeded <= 0) continue;
+    if (deltaNeeded > 0) {
+      const settlementKey = `monthly_rev_${summary.monthKey}_${c.username}`;
+      const txId = toSafeFirestoreDocId(`tx_rev_${summary.monthKey}_${c.username}_${c.earnedIncentiveAmount}`);
+      const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
+      const reason = c.settledAmount > 0
+        ? `Monthly Revenue Incentive Top-up (${summary.monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${c.settledAmount.toLocaleString('en-IN')}${note ? ` | ${note}` : ''}`
+        : `Monthly Revenue Target Incentive (${summary.monthLabel}): ${slabDesc}${note ? ` | ${note}` : ''}`;
 
-    const settlementKey = `monthly_rev_${summary.monthKey}_${c.username}`;
-    const txId = toSafeFirestoreDocId(`tx_rev_${summary.monthKey}_${c.username}_${c.earnedIncentiveAmount}`);
-    const slabDesc = `${c.activeSlab.label} (${c.activeSlab.percent}% on INR ${c.achievedAmount.toLocaleString('en-IN')})`;
-    const reason = c.settledAmount > 0
-      ? `Monthly Revenue Incentive Top-up (${summary.monthLabel}): ${slabDesc} — Total Earned INR ${c.earnedIncentiveAmount.toLocaleString('en-IN')} minus prior INR ${c.settledAmount.toLocaleString('en-IN')}${note ? ` | ${note}` : ''}`
-      : `Monthly Revenue Target Incentive (${summary.monthLabel}): ${slabDesc}${note ? ` | ${note}` : ''}`;
+      await addWalletTransaction(
+        c.username,
+        'credit',
+        deltaNeeded,
+        reason,
+        settlementKey,
+        { txId }
+      );
 
-    await addWalletTransaction(
-      c.username,
-      'credit',
-      deltaNeeded,
-      reason,
-      settlementKey,
-      { txId }
+      c.settledAmount += deltaNeeded;
+      credited.push({
+        username: c.username,
+        amount: deltaNeeded,
+        achievedAmount: c.achievedAmount,
+        slabLabel: c.activeSlab.label
+      });
+    }
+
+    const sachinDelta = await syncSachinMilestoneOverrideForCoordinator(
+      c,
+      summary.monthKey,
+      summary.monthLabel,
+      deletedTxIds,
+      note
     );
-
-    credited.push({
-      username: c.username,
-      amount: deltaNeeded,
-      achievedAmount: c.achievedAmount,
-      slabLabel: c.activeSlab.label
-    });
+    if (sachinDelta > 0) {
+      credited.push({
+        username: 'sachinsaha',
+        amount: sachinDelta,
+        achievedAmount: c.achievedAmount,
+        slabLabel: `50% DM Override (${c.displayName} · ${c.activeSlab.label})`
+      });
+    }
   }
 
   const totalCreditedAmount = credited.reduce((s, x) => s + x.amount, 0);

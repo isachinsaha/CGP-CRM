@@ -470,7 +470,7 @@ export default function IncentiveRulesManager({
                   </option>
                 </select>
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Highest achieved milestone slab % applies automatically for the month.
+                  Only the highest achieved milestone slab applies for the month (non-cumulative — e.g. upgrading from 1% to 3% pays 3% total, not 1% + 3%).
                 </p>
               </div>
             </div>
@@ -482,7 +482,7 @@ export default function IncentiveRulesManager({
                   Configured Incentive Slabs ({slabs.length})
                 </h5>
                 <span className="text-[10px] text-slate-400 font-mono">
-                  Evaluated highest matched milestone per coordinator / month
+                  Highest matched milestone only per coordinator / month (auto top-up difference)
                 </span>
               </div>
 
