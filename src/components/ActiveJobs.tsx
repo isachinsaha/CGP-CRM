@@ -2008,12 +2008,6 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                             <span className="text-xs font-black uppercase tracking-wider text-slate-200">
                               Configured Milestone Slabs ({sortedSlabs.length}{displayedCoord.extraLacPercentAfterSix ? ' + Extra' : ''})
                             </span>
-                            {isAdminUser && ['telecaller', 'coordinator', 'tl', 'manager'].includes(String(displayedCoord.role || '').trim().toLowerCase()) && (
-                              <span className="text-[11px] font-mono font-bold text-cyan-300">
-                                Digital Marketer (Sachin) Auto-Credit: 50% of earned milestone
-                                {displayedCoord.settledAmount > 0 ? ` (₹${Math.round(displayedCoord.settledAmount * 0.5).toLocaleString('en-IN')})` : ''}
-                              </span>
-                            )}
                           </div>
                           <div className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-nowrap gap-2">
                             {sortedSlabs.map((s) => {
