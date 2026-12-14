@@ -42,6 +42,11 @@ function normalizeStrictGender(raw: unknown): 'MALE' | 'FEMALE' | '' {
   return '';
 }
 
+function isBroadcastExcludedStage(stage?: unknown): boolean {
+  const s = String(stage || '').trim().toLowerCase();
+  return s === 'won' || s === 'lost';
+}
+
 interface ActiveBroadcastJob {
   jobId: string;
   campaignName: string;
@@ -187,7 +192,7 @@ export default function CandidateReactivation({ onSelectLead, onUpdateLead, user
       if (res.ok) {
         const data = await res.json();
         if (data.candidates) {
-          setMatchedCandidates(data.candidates);
+          setMatchedCandidates(data.candidates.filter((c: any) => !isBroadcastExcludedStage(c?.stage)));
           // By default, do not select any on mount so they can filter first
           setSelectedCandidateIds(new Set());
         }
@@ -371,6 +376,8 @@ export default function CandidateReactivation({ onSelectLead, onUpdateLead, user
   // Filter matchedCandidates to obtain filteredCandidates
   const filteredCandidates = useMemo(() => {
     return matchedCandidates.filter(lead => {
+      if (isBroadcastExcludedStage(lead.stage)) return false;
+
       // 1. Country Applied filter
       const matchesCountry = countryFilter === 'All' || 
         (lead.country && lead.country.trim().toLowerCase() === countryFilter.trim().toLowerCase());
@@ -789,7 +796,8 @@ export default function CandidateReactivation({ onSelectLead, onUpdateLead, user
       const data = await res.json();
       if (data.candidates) {
         const activeTpl = templates.find(t => t.id === selectedTemplateId);
-        const candidatesWithTpl = data.candidates.map((c: any) => {
+        const eligibleCandidates = data.candidates.filter((c: any) => !isBroadcastExcludedStage(c?.stage));
+        const candidatesWithTpl = eligibleCandidates.map((c: any) => {
           if (activeTpl && activeTpl.text) {
             return {
               ...c,

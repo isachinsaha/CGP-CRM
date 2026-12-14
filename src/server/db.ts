@@ -2027,6 +2027,48 @@ export function mergeTasksList(listA: any[], listB: any[]): any[] {
   });
 }
 
+export function normalizePhoneDigitsForMatch(raw?: string | null): string[] {
+  if (!raw) return [];
+  const parts = String(raw).split(/[,;/|\n]+/);
+  const results = new Set<string>();
+  for (const part of parts) {
+    let digits = part.replace(/\D/g, '');
+    if (!digits) continue;
+    if (digits.startsWith('00')) {
+      digits = digits.substring(2);
+    }
+    if (digits.length === 11 && digits.startsWith('0')) {
+      digits = digits.substring(1);
+    }
+    if (digits.length === 10) {
+      digits = `91${digits}`;
+    }
+    if (digits.length >= 7) {
+      results.add(digits);
+    }
+  }
+  return Array.from(results);
+}
+
+export function extractWhatsAppPhoneFromWamid(wamid?: string | null): string | null {
+  if (!wamid || typeof wamid !== 'string' || !wamid.startsWith('wamid.')) return null;
+  try {
+    const buf = Buffer.from(wamid.slice(6), 'base64');
+    if (buf.length >= 10 && buf[0] === 0x1c && buf[1] === 0x18) {
+      const len = buf[2];
+      if (len >= 7 && len <= 16 && 3 + len <= buf.length) {
+        const digits = buf.slice(3, 3 + len).toString('ascii');
+        if (/^\d{7,16}$/.test(digits)) {
+          return digits;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function extractNormalizedPhoneKeys(raw?: string | null): string[] {
   if (!raw) return [];
   const parts = String(raw).split(/[,;/|\n]+/);
@@ -2043,8 +2085,14 @@ export function extractNormalizedPhoneKeys(raw?: string | null): string[] {
 }
 
 export function arePhonesEquivalent(rawA?: string | null, rawB?: string | null): boolean {
+  const fullA = normalizePhoneDigitsForMatch(rawA);
+  const fullB = normalizePhoneDigitsForMatch(rawB);
+  if (fullA.length === 0 || fullB.length === 0) return false;
+  const fullBSet = new Set(fullB);
+  if (fullA.some(d => fullBSet.has(d))) return true;
+
+  // Allow last-10 fallback only if numbers don't carry two different valid country codes
   const keysA = extractNormalizedPhoneKeys(rawA);
-  if (keysA.length === 0) return false;
   const keysB = new Set(extractNormalizedPhoneKeys(rawB));
   return keysA.some(k => keysB.has(k));
 }
@@ -2068,9 +2116,34 @@ export function scoreLeadAsMaster(lead: Lead): number {
 }
 
 export function findBestMatchingLeadByPhone(leads: Lead[], phoneStr: string, excludeId?: string): Lead | null {
+  const targetFull = new Set(normalizePhoneDigitsForMatch(phoneStr));
   const targetKeys = new Set(extractNormalizedPhoneKeys(phoneStr));
-  if (targetKeys.size === 0) return null;
+  if (targetKeys.size === 0 && targetFull.size === 0) return null;
 
+  // Pass 1: Exact normalized full E.164 digits match (prevents cross-country collisions like +91 vs +977)
+  let exactBestLead: Lead | null = null;
+  let exactBestScore = -1;
+
+  for (const lead of leads) {
+    if (!lead || lead.isDeleted) continue;
+    if (excludeId && lead.id === excludeId) continue;
+
+    const leadFull = [
+      ...normalizePhoneDigitsForMatch(lead.phone),
+      ...normalizePhoneDigitsForMatch(lead.alternateNo)
+    ];
+    if (!leadFull.some(d => targetFull.has(d))) continue;
+
+    const candidateScore = scoreLeadAsMaster(lead);
+    if (!exactBestLead || candidateScore > exactBestScore) {
+      exactBestLead = lead;
+      exactBestScore = candidateScore;
+    }
+  }
+
+  if (exactBestLead) return exactBestLead;
+
+  // Pass 2: Legacy/corrupted fallback (matches last 10 digits if stored phone was truncated/corrupted +91)
   let bestLead: Lead | null = null;
   let bestScore = -1;
 
@@ -2083,6 +2156,15 @@ export function findBestMatchingLeadByPhone(leads: Lead[], phoneStr: string, exc
       ...extractNormalizedPhoneKeys(lead.alternateNo)
     ];
     if (!leadKeys.some(k => targetKeys.has(k))) continue;
+
+    // Avoid cross-country false matches when both numbers have distinct explicit non-91 country codes
+    const storedFull = normalizePhoneDigitsForMatch(lead.phone)[0] || '';
+    const targetPrimaryFull = Array.from(targetFull)[0] || '';
+    const bothNon91Different =
+      storedFull.length >= 11 && !storedFull.startsWith('91') &&
+      targetPrimaryFull.length >= 11 && !targetPrimaryFull.startsWith('91') &&
+      storedFull !== targetPrimaryFull;
+    if (bothNon91Different) continue;
 
     const candidateScore = scoreLeadAsMaster(lead);
     if (!bestLead || candidateScore > bestScore) {
@@ -2225,6 +2307,7 @@ function syncAndMergeLeadsList(
         String(chosen.assignedTo || '') !== String(cloud.assignedTo || '') ||
         String(chosen.stage || '') !== String(cloud.stage || '') ||
         String(chosen.name || '') !== String(cloud.name || '') ||
+        String(chosen.phone || '') !== String(cloud.phone || '') ||
         Boolean(chosen.isDeleted) !== Boolean(cloud.isDeleted) ||
         Boolean(chosen.autoReplySent) !== Boolean(cloud.autoReplySent) ||
         (chosen.messages?.length || 0) !== (cloud.messages?.length || 0) ||
@@ -2725,6 +2808,9 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
 
       // Only mark DATA_FILE_SYNCED after pending uploads actually committed to Firestore
       setSyncedLeadsSnapshot(pendingUpload.finalLeads);
+
+      // Repair any corrupted international +91 numbers newly pulled from Cloud Firestore
+      healCorruptedInternationalPhones().catch(() => {});
     } else {
       // Delta query found 0 new updates in cloud - database is already synchronized!
       console.log('[Firestore Background] Cloud leads are fully up to date.');
@@ -3353,11 +3439,11 @@ export async function addOrMergeInboundLead(
       if (existingByPhone.serialNo) merged.serialNo = existingByPhone.serialNo;
       if (existingByPhone.intake) merged.intake = existingByPhone.intake;
 
-      // Mark previous outbound messages read if new inbound message arrived from lead
+      // Mark previous non-failed outbound messages read if new inbound message arrived from lead
       const hasNewLeadMsg = (lead.messages || []).some(m => m && m.sender === 'lead');
       if (hasNewLeadMsg && Array.isArray(merged.messages)) {
         merged.messages = merged.messages.map(m =>
-          m && m.sender !== 'lead' ? { ...m, status: 'read' as const } : m
+          m && m.sender !== 'lead' && m.status !== 'failed' ? { ...m, status: 'read' as const } : m
         );
       }
 
@@ -8383,6 +8469,129 @@ export async function getNotifications(): Promise<AppNotification[]> {
 export async function saveNotifications(notifications: AppNotification[]): Promise<void> {
   // Notifications fully disabled
 }
+
+// ==========================================
+// ONE-TIME SELF-HEALING FOR TRUNCATED INTERNATIONAL WHATSAPP NUMBERS
+// ==========================================
+
+let internationalPhoneHealCompleted = false;
+let isHealingInternationalPhones = false;
+
+export async function healCorruptedInternationalPhones(): Promise<{ scanned: number; repaired: number; repairedLeads: Array<{ id: string; name: string; oldPhone: string; newPhone: string }> }> {
+  if (isHealingInternationalPhones) {
+    return { scanned: 0, repaired: 0, repairedLeads: [] };
+  }
+  isHealingInternationalPhones = true;
+  const repairedLeads: Array<{ id: string; name: string; oldPhone: string; newPhone: string }> = [];
+  try {
+    const leads = await getLeads();
+    const candidatesToHeal: Array<{ id: string; oldPhone: string; newPhone: string; fixFailedMsgs: boolean }> = [];
+
+    for (const lead of leads) {
+      if (!lead || lead.isDeleted) continue;
+      const storedDigits = String(lead.phone || '').replace(/\D/g, '');
+      const last10 = storedDigits.slice(-10);
+      const isTruncatedIndian =
+        storedDigits.length === 10 ||
+        (storedDigits.length === 12 && storedDigits.startsWith('91'));
+
+      let authenticDigits: string | null = null;
+      if (isTruncatedIndian && last10.length === 10 && Array.isArray(lead.messages)) {
+        for (let i = lead.messages.length - 1; i >= 0; i--) {
+          const m = lead.messages[i];
+          if (!m || m.sender !== 'lead') continue;
+          const decoded = extractWhatsAppPhoneFromWamid(m.wamid || m.id);
+          if (decoded && decoded.length >= 11 && !decoded.startsWith('91') && decoded.slice(-10) === last10) {
+            authenticDigits = decoded;
+            break;
+          }
+        }
+      }
+
+      const hasMislabeledFailedMsg = Array.isArray(lead.messages) && lead.messages.some(
+        m => m && m.sender !== 'lead' && m.errorDetails && m.status !== 'failed'
+      );
+
+      if (authenticDigits || hasMislabeledFailedMsg) {
+        candidatesToHeal.push({
+          id: lead.id,
+          oldPhone: String(lead.phone || ''),
+          newPhone: authenticDigits ? `+${authenticDigits}` : String(lead.phone || ''),
+          fixFailedMsgs: hasMislabeledFailedMsg
+        });
+      }
+    }
+
+    for (const item of candidatesToHeal) {
+      try {
+        const updated = await updateSingleLead(
+          item.id,
+          (target) => {
+            const oldPhone = String(target.phone || '');
+            const phoneChanged = item.newPhone && oldPhone !== item.newPhone;
+            if (phoneChanged) {
+              target.phone = item.newPhone;
+              if (!Array.isArray(target.timeline)) target.timeline = [];
+              const alreadyLogged = target.timeline.some(
+                t => t && typeof t.text === 'string' && t.text.includes(item.newPhone) && t.text.includes('Auto-repaired international WhatsApp number')
+              );
+              if (!alreadyLogged) {
+                target.timeline.push({
+                  id: `tl_heal_phone_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  type: 'system',
+                  text: `Auto-repaired international WhatsApp number from ${oldPhone} to ${item.newPhone} using verified WhatsApp sender ID.`,
+                  actor: 'System',
+                  timestamp: new Date().toISOString()
+                });
+              }
+            }
+            if (item.fixFailedMsgs && Array.isArray(target.messages)) {
+              target.messages = target.messages.map(m =>
+                m && m.sender !== 'lead' && m.errorDetails && m.status !== 'failed'
+                  ? { ...m, status: 'failed' as const }
+                  : m
+              );
+            }
+            return target;
+          },
+          { skipRemotePull: true, allowDeferredSync: true }
+        );
+        if (updated && item.oldPhone !== item.newPhone) {
+          repairedLeads.push({
+            id: item.id,
+            name: updated.name,
+            oldPhone: item.oldPhone,
+            newPhone: item.newPhone
+          });
+        }
+      } catch (err) {
+        console.warn(`[PhoneHeal] Failed to heal lead ${item.id}:`, err);
+      }
+    }
+
+    if (repairedLeads.length > 0) {
+      console.log(`[PhoneHeal] Automatically repaired ${repairedLeads.length} international WhatsApp lead phone number(s).`);
+    }
+
+    return {
+      scanned: leads.length,
+      repaired: repairedLeads.length,
+      repairedLeads
+    };
+  } finally {
+    isHealingInternationalPhones = false;
+  }
+}
+
+// Schedule a single non-blocking startup pass to heal any existing corrupted international WhatsApp leads
+setTimeout(() => {
+  if (internationalPhoneHealCompleted) return;
+  internationalPhoneHealCompleted = true;
+  healCorruptedInternationalPhones().catch(err => {
+    console.warn('[PhoneHeal] Startup international phone heal skipped:', err?.message || err);
+  });
+}, 4500);
+
 
 
 

@@ -280,16 +280,25 @@ export function replaceTemplatePlaceholders(
 export function formatPhoneForWhatsApp(rawPhone: string): string {
   if (!rawPhone) return '';
   // Strip all non-digit characters
-  let digits = rawPhone.replace(/\D/g, '');
-  // If Indian 10 digits without country code, prefix 91
-  if (digits.length === 10) {
-    digits = `91${digits}`;
-  }
-  // Strip leading double zeros if present
+  let digits = String(rawPhone).replace(/\D/g, '');
+  // Strip international exit prefix 00 first (e.g. 00965... -> 965...)
   if (digits.startsWith('00')) {
     digits = digits.substring(2);
   }
+  // Strip single leading trunk 0 on local 11-digit numbers (e.g. 09832354098 -> 9832354098)
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.substring(1);
+  }
+  // If 10 digits without country code, assume default India (+91); keep 11+ international numbers intact
+  if (digits.length === 10) {
+    digits = `91${digits}`;
+  }
   return digits;
+}
+
+export function formatE164Phone(rawPhone: string): string {
+  const digits = formatPhoneForWhatsApp(rawPhone);
+  return digits ? `+${digits}` : '';
 }
 
 export interface SendWhatsAppResult {

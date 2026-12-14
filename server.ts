@@ -92,12 +92,13 @@ import {
   getLeadAuditLogs,
   getLeadArchives,
   listCloudBackupSnapshots,
-  loadCloudBackupSnapshot
+  loadCloudBackupSnapshot,
+  extractWhatsAppPhoneFromWamid
 } from './src/server/db.ts';
 import type { Lead, Message, LeadStage, FitScore, Coordinator, Job, ImportantUpdate, Wallet, WalletTransaction, IncentiveRule, WhatsAppTemplate, WhatsAppAutoReplySettings, MediaItem, AppNotification } from './src/types.ts';
 import type { FullDatabaseBackup } from './src/server/db.ts';
 import { isDefaultExperience, getEffectiveExperience, getEffectiveIntake, isCoordinatorMatch } from './src/utils.ts';
-import { DEFAULT_WHATSAPP_TEMPLATES, sendWhatsAppMessage, replaceTemplatePlaceholders, formatPhoneForWhatsApp, fetchMetaWhatsAppTemplates } from './src/server/whatsapp.ts';
+import { DEFAULT_WHATSAPP_TEMPLATES, sendWhatsAppMessage, replaceTemplatePlaceholders, formatPhoneForWhatsApp, formatE164Phone, fetchMetaWhatsAppTemplates } from './src/server/whatsapp.ts';
 import { generateCandidateCvPdf, autoGenerateAndPersistCandidateCv } from './src/server/cvGenerator.ts';
 import { computeSentinelOverview, applyAiAssistantFix, askAiCopilot, getLeadSpecificAiSuggestions } from './src/server/aiSentinel.ts';
 import { startOpsPaymentsRealtimeListener, onOpsPaymentsUpdated } from './src/server/opsSync.ts';
@@ -3454,7 +3455,7 @@ app.post('/api/whatsapp/start-chat', async (req, res) => {
         entryDate: nowIso.split('T')[0],
         assignDate: assignedCoordinator ? nowIso.split('T')[0] : '',
         name: candidateName,
-        phone: cleanPhone,
+        phone: formatE164Phone(cleanPhone) || cleanPhone,
         alternateNo: '',
         email: '',
         gender: 'M',
@@ -4198,7 +4199,7 @@ app.post('/api/leads/:id/simulate-reply', async (req, res) => {
 
       if (!Array.isArray(lead.messages)) lead.messages = [];
       lead.messages.forEach(m => {
-        if (m && m.sender !== 'lead') m.status = 'read';
+        if (m && m.sender !== 'lead' && m.status !== 'failed') m.status = 'read';
       });
       lead.messages.push(incomingMessage);
 
@@ -4482,6 +4483,7 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
     const touchedLeadMutations = new Map<string, {
       statusUpdates: Array<{ wamid?: string; status: 'sent' | 'delivered' | 'read' | 'failed'; errorDetails?: string; fallbackLatestOutbound?: boolean }>;
       inboundMessages: Array<{ msg: Message; timelineEntry: any; updatedAt: string }>;
+      repairedPhone?: string;
     }>();
     const ensureMutation = (leadId: string) => {
       let entry = touchedLeadMutations.get(leadId);
@@ -4528,7 +4530,7 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
         if (matchedRecipientLead && Array.isArray(matchedRecipientLead.messages) && matchedRecipientLead.messages.length > 0) {
           for (let mIdx = matchedRecipientLead.messages.length - 1; mIdx >= 0; mIdx--) {
             const m = matchedRecipientLead.messages[mIdx];
-            if (m && m.sender !== 'lead') {
+            if (m && m.sender !== 'lead' && (m.status !== 'failed' || newStatus === 'failed')) {
               ensureMutation(matchedRecipientLead.id).statusUpdates.push({
                 wamid: m.id,
                 status: newStatus,
@@ -4598,6 +4600,22 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
           timestamp: inMsg.timestamp || new Date().toISOString()
         };
 
+        const authenticDigits = extractWhatsAppPhoneFromWamid(inMsg.id) || formatPhoneForWhatsApp(inMsg.fromNumber);
+        const existingDigits = String(lead.phone || '').replace(/\D/g, '');
+        let activePhoneForReply = lead.phone;
+        if (
+          authenticDigits &&
+          authenticDigits.length >= 11 &&
+          !authenticDigits.startsWith('91') &&
+          existingDigits.slice(-10) === authenticDigits.slice(-10) &&
+          (existingDigits.length === 10 || (existingDigits.length === 12 && existingDigits.startsWith('91')))
+        ) {
+          const correctedPhone = `+${authenticDigits}`;
+          ensureMutation(lead.id).repairedPhone = correctedPhone;
+          lead.phone = correctedPhone;
+          activePhoneForReply = correctedPhone;
+        }
+
         ensureMutation(lead.id).inboundMessages.push({
           msg: incomingMsg,
           timelineEntry,
@@ -4606,7 +4624,7 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
         updatedCount++;
         console.log(`[Webhook] Queued atomic append for message "${inMsg.id}" to candidate "${lead.name}".`);
 
-        handleAutoReplyIfEnabled(lead.id, lead.phone, lead.name);
+        handleAutoReplyIfEnabled(lead.id, activePhoneForReply, lead.name);
       } else {
         // Candidate not found: Create brand new unassigned inquiry for Requesting
         const cleanNameId = `CONTACT_${cleanPhone.slice(-10)}`;
@@ -4648,9 +4666,10 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
           inferredCampaign = inMsg.campaignHint || 'Israel';
         }
 
+        const formattedInboundPhone = formatE164Phone(inMsg.fromNumber) || `+${cleanPhone}`;
         const candidateName = inMsg.senderName && inMsg.senderName.trim().length > 1
           ? inMsg.senderName.trim()
-          : `WhatsApp Lead ${cleanPhone.slice(-10)}`;
+          : `WhatsApp Lead ${formattedInboundPhone}`;
 
         const newLead: Lead = {
           id: newLeadId,
@@ -4658,7 +4677,7 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
           entryDate: (inMsg.timestamp || new Date().toISOString()).split('T')[0],
           assignDate: '',
           name: candidateName,
-          phone: cleanPhone.startsWith('91') && cleanPhone.length > 10 ? `+${cleanPhone}` : `+91${cleanPhone.slice(-10)}`,
+          phone: formattedInboundPhone,
           gender: 'Not defined',
           age: '',
           origin: '',
@@ -4753,9 +4772,21 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
             }
           }
 
+          if (mut.repairedPhone && targetLead.phone !== mut.repairedPhone) {
+            const oldPhone = targetLead.phone;
+            targetLead.phone = mut.repairedPhone;
+            targetLead.timeline.push({
+              id: `tl_repair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type: 'system',
+              text: `Auto-repaired international WhatsApp number from ${oldPhone} to ${mut.repairedPhone} from inbound message.`,
+              actor: 'System',
+              timestamp: new Date().toISOString()
+            });
+          }
+
           if (mut.inboundMessages.length > 0) {
             targetLead.messages.forEach(m => {
-              if (m && m.sender !== 'lead') {
+              if (m && m.sender !== 'lead' && m.status !== 'failed') {
                 m.status = 'read';
               }
             });
@@ -4862,7 +4893,7 @@ app.post('/api/whatsapp/bulk-sync', async (req, res) => {
         return;
       }
       const last10 = cleanDigits.slice(-10);
-      const formattedPhone = `+91${last10}`;
+      const formattedPhone = formatE164Phone(cleanDigits) || `+${cleanDigits}`;
 
       // Check if lead already exists across phone & alternateNo
       const existingLead = findBestMatchingLeadByPhone(leads, formattedPhone);
@@ -6985,6 +7016,11 @@ function normalizeStrictGender(raw: unknown): 'MALE' | 'FEMALE' | '' {
   return '';
 }
 
+function isBroadcastExcludedStage(stage?: string | null): boolean {
+  const norm = String(stage || '').trim().toLowerCase();
+  return norm === 'won' || norm === 'lost';
+}
+
 function toCompactReactivationCandidate(c: any, includeLastMessage = false): any {
   const compactMsgs =
     includeLastMessage && Array.isArray(c.messages) && c.messages.length > 0
@@ -7230,9 +7266,10 @@ app.post('/api/reactivation/scan', async (req, res) => {
     
     const requestedGender = normalizeStrictGender(gender);
 
-    // Filter stale/inactive leads
+    // Filter stale/inactive leads (strictly exclude Won & Lost buckets from Broadcast outreach)
     let inactiveCandidates = leads.filter(l => {
       if (l.isDeleted) return false;
+      if (isBroadcastExcludedStage(l.stage)) return false;
 
       // Strict gender filter: when MALE or FEMALE is requested, exclude opposite gender AND undefined/Not defined/empty/unknown genders
       if (requestedGender) {
@@ -7247,9 +7284,9 @@ app.post('/api/reactivation/scan', async (req, res) => {
       const ageInMs = Date.now() - lastUpdatedDate.getTime();
       const ageInMonths = Math.max(0, ageInMs / (1000 * 60 * 60 * 24 * 30));
       
-      // Candidate is stale if age in months is >= inactivityMonths, or they are in cold/lost stage, or they have no messages
+      // Candidate is stale if age in months is >= inactivityMonths, or they are in cold stage, or they have no messages
       // Bypassed if inactivityMonths is -1 (Show All Candidates)
-      const isStale = inactivityMonths === -1 || ageInMonths >= (inactivityMonths || 6) || l.stage === 'cold_leads' || l.stage === 'lost' || !l.messages || l.messages.length === 0;
+      const isStale = inactivityMonths === -1 || ageInMonths >= (inactivityMonths || 6) || l.stage === 'cold_leads' || !l.messages || l.messages.length === 0;
       
       // Ensure they aren't already actively being contacted for another specific campaign
       const notInActiveCampaign = inactivityMonths === -1 || !l.campaign || !l.campaign.toLowerCase().startsWith('reactivation -');
@@ -7488,7 +7525,7 @@ app.post('/api/reactivation/ai-suggest-vacancy', async (req, res) => {
     } = req.body;
 
     let leads = await getLeads();
-    let pool = leads.filter(l => !l.isDeleted);
+    let pool = leads.filter(l => !l.isDeleted && !isBroadcastExcludedStage(l.stage));
 
     if (Array.isArray(candidateIds) && candidateIds.length > 0) {
       pool = pool.filter(l => candidateIds.includes(l.id));
@@ -7512,7 +7549,7 @@ app.post('/api/reactivation/ai-suggest-vacancy', async (req, res) => {
     }
 
     if (pool.length === 0) {
-      pool = leads.filter(l => !l.isDeleted).slice(0, 30);
+      pool = leads.filter(l => !l.isDeleted && !isBroadcastExcludedStage(l.stage)).slice(0, 30);
     }
 
     // Take sample to analyze candidate area of interests
@@ -7870,6 +7907,25 @@ app.post('/api/reactivation/launch', async (req, res) => {
       return;
     }
 
+    // Server-side safeguard: never dispatch broadcast messages to leads in Won or Lost buckets
+    const currentLeads = await getLeads();
+    const leadStageMap = new Map<string, Lead>();
+    currentLeads.forEach(l => {
+      if (l && l.id) leadStageMap.set(l.id, l);
+    });
+    const eligibleTargets = targets.filter((t: any) => {
+      const matched = t?.leadId ? leadStageMap.get(t.leadId) : undefined;
+      if (matched && (matched.isDeleted || isBroadcastExcludedStage(matched.stage))) {
+        return false;
+      }
+      return true;
+    });
+    const excludedCount = targets.length - eligibleTargets.length;
+    if (eligibleTargets.length === 0) {
+      res.status(400).json({ error: 'Selected candidates are in Won or Lost buckets and are excluded from broadcasts.' });
+      return;
+    }
+
     const now = new Date();
     const dateStr = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     const timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
@@ -7881,7 +7937,7 @@ app.post('/api/reactivation/launch', async (req, res) => {
       campaignName,
       jobTitle: jobTitle || 'Vacancy Outreach',
       status: 'running',
-      total: targets.length,
+      total: eligibleTargets.length,
       processed: 0,
       sentCount: 0,
       failedCount: 0,
@@ -7897,7 +7953,7 @@ app.post('/api/reactivation/launch', async (req, res) => {
         jobTitle: jobTitle || '',
         country: country || '',
         salary: salary || '',
-        targets,
+        targets: eligibleTargets,
         templateId,
         targetGender: gender
       });
@@ -7908,8 +7964,9 @@ app.post('/api/reactivation/launch', async (req, res) => {
       queued: true,
       jobId,
       campaignName,
-      total: targets.length,
-      count: targets.length
+      total: eligibleTargets.length,
+      count: eligibleTargets.length,
+      excludedCount
     });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -7978,12 +8035,16 @@ app.post('/api/reactivation/simulate-reply', async (req, res) => {
 
 
 
-// Helper to robustly match phone numbers by comparing the last 10 digits
+// Helper to match phone numbers while preserving distinct international country codes
 function arePhonesMatching(phoneA: string, phoneB: string): boolean {
-  const cleanA = String(phoneA || '').replace(/\D/g, '');
-  const cleanB = String(phoneB || '').replace(/\D/g, '');
-  if (!cleanA || !cleanB) return false;
-  return cleanA === cleanB || (cleanA.length >= 10 && cleanB.length >= 10 && cleanA.slice(-10) === cleanB.slice(-10));
+  const normA = formatPhoneForWhatsApp(phoneA);
+  const normB = formatPhoneForWhatsApp(phoneB);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (normA.length >= 11 && !normA.startsWith('91') && normB.length >= 11 && !normB.startsWith('91')) {
+    return false;
+  }
+  return normA.length >= 10 && normB.length >= 10 && normA.slice(-10) === normB.slice(-10);
 }
 
 // POST simulate incoming WhatsApp Meta ad Webhook lead
