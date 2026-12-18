@@ -2396,12 +2396,9 @@ export default function LeadModal({
                           const raw = String(formFields.assignedTo || '').trim();
                           if (!raw || raw.toLowerCase() === 'unassigned') return '';
                           const lower = raw.toLowerCase();
-                          if (coordinators && coordinators.length > 0) {
-                            const hit = coordinators.find(c => c.username.toLowerCase() === lower || (c.displayName && c.displayName.toLowerCase() === lower));
-                            return hit ? hit.username : raw;
-                          }
-                          const fb = ['Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'].find(c => c.toLowerCase() === lower);
-                          return fb || raw;
+                          const activeCoords = (coordinators || []).filter(c => !c.isDeleted);
+                          const hit = activeCoords.find(c => c.username.toLowerCase() === lower || (c.displayName && c.displayName.toLowerCase() === lower));
+                          return hit ? hit.username : raw;
                         })()}
                         onChange={(val) => {
                           const hasRealCoordinator = val && val.trim() !== '' && val.toLowerCase() !== 'unassigned';
@@ -2415,17 +2412,12 @@ export default function LeadModal({
                         }}
                         options={[
                           { value: '', label: '👤 UNASSIGNED' },
-                          ...(coordinators && coordinators.length > 0 ? (
-                            coordinators.map(coord => ({
+                          ...(coordinators || [])
+                            .filter(c => !c.isDeleted)
+                            .map(coord => ({
                               value: coord.username,
                               label: `👤 ${coord.displayName.toUpperCase()} (${coord.role === 'admin' ? 'ADMIN' : 'TELECALLER'})`
                             }))
-                          ) : (
-                            ['Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'].map(coord => ({
-                              value: coord,
-                              label: `👤 ${coord.toUpperCase()} (TELECALLER)`
-                            }))
-                          ))
                         ]}
                         className="w-full text-xs sm:text-[13px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-750 focus:ring-1 focus:ring-accent-purple focus:outline-none disabled:bg-slate-850 text-emerald-800 dark:text-emerald-400 font-semibold cursor-pointer"
                         dropdownClassName="w-64 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"

@@ -209,6 +209,7 @@ export interface Coordinator {
   role: 'admin' | 'agent';
   createdAt: string;
   isDeleted?: boolean;
+  deletedAt?: string | null;
 }
 
 export interface Job {
@@ -235,6 +236,7 @@ export interface Job {
   isActive?: boolean;
   isDeleted?: boolean;
   deletedAt?: string | null;
+  restoredAt?: string | null;
   createdAt: string;
   updatedAt?: string;
 }

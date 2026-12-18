@@ -25,6 +25,8 @@ import {
   getLeadById, 
   flushPendingLeadsDiskSync,
   getCoordinators,
+  upsertSingleCoordinator,
+  softDeleteCoordinator,
   findBestMatchingLeadByPhone,
   hasAssignedCoordinator,
   mergeLeadProfiles,
@@ -36,6 +38,7 @@ import {
   saveJobs,
   upsertSingleJob,
   softDeleteJob,
+  permanentDeleteJob,
   restoreSingleJob,
   getUpdates, 
   saveUpdates, 
@@ -82,7 +85,10 @@ import {
   backupFileToFirestore,
   syncAndRestoreMissingUploadsFromFirestore,
   restoreSingleFileFromFirestore,
+  deleteFileBackupFromFirestore,
   getMediaItems,
+  upsertSingleMediaItem,
+  deleteSingleMediaItem,
   saveMediaItems,
   getNotifications,
   saveNotifications,
@@ -417,7 +423,6 @@ app.post('/api/media', async (req, res) => {
       return;
     }
 
-    const items = await getMediaItems();
     const newItem: MediaItem = {
       id: `media_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       name,
@@ -428,8 +433,7 @@ app.post('/api/media', async (req, res) => {
       uploadedAt: new Date().toISOString()
     };
 
-    items.push(newItem);
-    await saveMediaItems(items);
+    await upsertSingleMediaItem(newItem);
     res.json({ success: true, item: newItem });
   } catch (err: any) {
     console.error('Failed to save media item:', err);
@@ -438,37 +442,15 @@ app.post('/api/media', async (req, res) => {
   }
 });
 
-// DELETE a media item from Media Library
+// DELETE a media item from Media Library (permanent tombstoned delete across local, Firestore & file_backups)
 app.delete('/api/media/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    let items = await getMediaItems();
-    
-    // Find item to delete
-    const itemToDelete = items.find(item => item.id === id);
-    if (!itemToDelete) {
+    const deleted = await deleteSingleMediaItem(id);
+    if (!deleted) {
       res.status(404).json({ error: 'Media item not found' });
       return;
     }
-
-    // Filter out the item
-    items = items.filter(item => item.id !== id);
-    await saveMediaItems(items);
-
-    // Optional: delete actual file from disk if it was local in /uploads/
-    if (itemToDelete.url.startsWith('/uploads/')) {
-      const fileName = path.basename(itemToDelete.url);
-      const filePath = path.join(UPLOADS_DIR, fileName);
-      if (fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-          console.log(`[MediaLibrary] Deleted physical file: ${filePath}`);
-        } catch (fileErr) {
-          console.error(`[MediaLibrary] Failed to delete physical file ${filePath}:`, fileErr);
-        }
-      }
-    }
-
     res.json({ success: true });
   } catch (err: any) {
     console.error('Failed to delete media item:', err);
@@ -561,6 +543,79 @@ async function safeGenerateContent(
 
       if (uniqueModels.indexOf(modelAttempt) < uniqueModels.length - 1) {
         console.warn(`[Gemini API] Model "${modelAttempt}" failed. Retrying automatically with next available fallback model...`);
+      }
+    }
+  }
+  throw lastError;
+}
+
+// Helper for modern @google/genai Interactions API (ai.interactions.create) with smart model fallback & retry
+async function safeInteractionJson<T = any>(
+  ai: GoogleGenAI,
+  params: {
+    model?: string;
+    fallbackModels?: string[];
+    input: any;
+    systemInstruction?: string;
+    thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+    schema?: Record<string, any>;
+    retries?: number;
+  }
+): Promise<T> {
+  const primary = params.model || 'gemini-4-hydrogen';
+  const modelsToTry = Array.from(
+    new Set([primary, ...(params.fallbackModels || ['gemini-3.5-flash-lite'])].filter(Boolean))
+  );
+  let lastError: any = null;
+
+  for (const modelAttempt of modelsToTry) {
+    const maxAttempts = Math.max(1, (params.retries ?? 1) + 1);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const effectiveThinking =
+          modelAttempt === 'gemini-3.5-flash-lite'
+            ? (params.thinkingLevel === 'high' || params.thinkingLevel === 'medium' ? 'low' : (params.thinkingLevel || 'minimal'))
+            : (params.thinkingLevel === 'minimal' ? 'low' : params.thinkingLevel);
+
+        const interaction = await ai.interactions.create({
+          model: modelAttempt,
+          input: params.input,
+          system_instruction: params.systemInstruction,
+          generation_config: effectiveThinking ? { thinking_level: effectiveThinking } : undefined,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            ...(params.schema ? { schema: params.schema } : {})
+          },
+          store: false
+        });
+
+        const raw = (interaction.output_text || '').trim();
+        if (!raw) throw new Error('Empty JSON output from Gemini Interactions API');
+
+        const cleaned = raw
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        return JSON.parse(cleaned) as T;
+      } catch (err: any) {
+        lastError = err;
+        const errMsg = (err?.message || String(err)).toLowerCase();
+        const isQuota =
+          errMsg.includes('resource_exhausted') ||
+          errMsg.includes('rate limit') ||
+          errMsg.includes('too_many_requests') ||
+          errMsg.includes('quota') ||
+          err?.status === 429;
+        if (isQuota) {
+          console.warn(`[Gemini Interactions] Model "${modelAttempt}" rate-limited (429), switching to fallback model if available.`);
+          break; // Switch to next model immediately
+        }
+        if (attempt >= maxAttempts - 1) {
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 350 * Math.pow(2, attempt)));
       }
     }
   }
@@ -1911,7 +1966,7 @@ app.post('/api/metadata', async (req, res) => {
 // GET /api/coordinators (Requires Admin role or at least an authenticated session)
 app.get('/api/coordinators', async (req, res) => {
   try {
-    const coordinators = await getCoordinators();
+    const coordinators = await getCoordinators(req.query.refresh === '1');
     // Send full details including passwords to admin so they can manage them in UI
     res.json(coordinators);
   } catch (err) {
@@ -1933,7 +1988,7 @@ app.post('/api/coordinators', async (req, res) => {
       return;
     }
 
-    const coordinators = await getCoordinators();
+    const coordinators = await getCoordinators(true);
     const cleanUsername = String(username).trim();
     
     // Check duplication
@@ -1952,10 +2007,9 @@ app.post('/api/coordinators', async (req, res) => {
       createdAt: new Date().toISOString()
     };
 
-    coordinators.push(newCoord);
-    await saveCoordinators(coordinators);
+    const saved = await upsertSingleCoordinator(newCoord, { isNew: true });
 
-    res.status(201).json({ success: true, coordinator: newCoord });
+    res.status(201).json({ success: true, coordinator: saved });
   } catch (err) {
     const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
     res.status(status).json({ error: (err as Error).message });
@@ -1973,7 +2027,7 @@ app.put('/api/coordinators/:id', async (req, res) => {
     const { id } = req.params;
     const { username, displayName, password, role: coordRole } = req.body;
 
-    const coordinators = await getCoordinators();
+    const coordinators = await getCoordinators(true);
     const matchedIdx = coordinators.findIndex(c => c.id === id);
 
     if (matchedIdx === -1) {
@@ -1984,7 +2038,6 @@ app.put('/api/coordinators/:id', async (req, res) => {
     const originalUsername = coordinators[matchedIdx].username;
     const cleanUsername = String(username || '').trim();
 
-    // Prevent making administrative self-demotion or disabling the main admin account if we want to be safe, but keep it flexible
     if (id === 'coord_admin' && coordRole === 'agent') {
       res.status(400).json({ error: 'Cannot demote the primary master administrator account.' });
       return;
@@ -2004,7 +2057,7 @@ app.put('/api/coordinators/:id', async (req, res) => {
     if (password) coordinators[matchedIdx].password = String(password).trim();
     if (coordRole) coordinators[matchedIdx].role = coordRole;
 
-    await saveCoordinators(coordinators);
+    const saved = await upsertSingleCoordinator(coordinators[matchedIdx]);
 
     // If username/displayName changed, optionally update the leads that were assigned to the old username/displayName
     if (cleanUsername && cleanUsername.toLowerCase() !== originalUsername.toLowerCase()) {
@@ -2017,14 +2070,14 @@ app.put('/api/coordinators/:id', async (req, res) => {
       );
     }
 
-    res.json({ success: true, coordinator: coordinators[matchedIdx] });
+    res.json({ success: true, coordinator: saved });
   } catch (err) {
     const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
     res.status(status).json({ error: (err as Error).message });
   }
 });
 
-// DELETE /api/coordinators/:id (Admin only)
+// DELETE /api/coordinators/:id (Admin only, atomic soft-delete with persistent tombstone)
 app.delete('/api/coordinators/:id', async (req, res) => {
   try {
     if (!(await checkIsAdmin(req))) {
@@ -2038,15 +2091,11 @@ app.delete('/api/coordinators/:id', async (req, res) => {
       return;
     }
 
-    const coordinators = await getCoordinators();
-    const targetCoord = coordinators.find(c => c.id === id);
+    const targetCoord = await softDeleteCoordinator(id);
     if (!targetCoord) {
       res.status(404).json({ error: 'Coordinator account not found.' });
       return;
     }
-
-    const filtered = coordinators.filter(c => c.id !== id);
-    await saveCoordinators(filtered);
 
     // Unassign leads previously assigned to this coordinator
     await updateMultipleLeads(
@@ -5591,7 +5640,12 @@ app.put('/api/jobs/:id', async (req, res) => {
       updatedAt: new Date().toISOString()
     };
 
+    const oldImageUrl = jobs[idx].imageUrl;
     const saved = await upsertSingleJob(updatedJob, 'update');
+    if (oldImageUrl && oldImageUrl !== nextImageUrl) {
+      const latestJobs = await getJobs(true);
+      cleanupUnusedJobCreativeFile(oldImageUrl, latestJobs);
+    }
     res.json(saved);
   } catch (err) {
     const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
@@ -5599,7 +5653,7 @@ app.put('/api/jobs/:id', async (req, res) => {
   }
 });
 
-// DELETE a job (safe soft-delete: moves to Archive so creative + details are never lost)
+// DELETE a job (safe soft-delete: moves to Archive and persists tombstone so it never resurrects)
 app.delete('/api/jobs/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -5609,6 +5663,26 @@ app.delete('/api/jobs/:id', async (req, res) => {
       return;
     }
     res.json({ success: true, softDeleted: true });
+  } catch (err) {
+    const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
+    res.status(status).json({ error: (err as Error).message });
+  }
+});
+
+// DELETE a job permanently from the Archive (removes from Archive and deletes unused creative file)
+app.delete('/api/jobs/:id/permanent', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await permanentDeleteJob(id);
+    if (result.imageUrl && result.imageUrl.startsWith('/uploads/job_creative_')) {
+      const remainingJobs = await getJobs(true);
+      const isUsedElsewhere = remainingJobs.some(j => j.imageUrl === result.imageUrl);
+      if (!isUsedElsewhere) {
+        cleanupUnusedJobCreativeFile(result.imageUrl, remainingJobs);
+        deleteFileBackupFromFirestore(path.basename(result.imageUrl)).catch(() => {});
+      }
+    }
+    res.json({ success: true, permanentlyDeleted: true });
   } catch (err) {
     const status = (err as Error)?.message?.includes('Cloud save failed') ? 503 : 500;
     res.status(status).json({ error: (err as Error).message });
@@ -8745,7 +8819,7 @@ Remarks Logs: ${remarksStr || 'No call log history.'}`;
 }
 
 
-// POST Fast Conversational AI Candidate Matcher (Strictly scoped to Coordinator's own leads)
+// POST Smart AI Candidate Matcher (2-Stage Gemini 4 Hydrogen Brain, strictly scoped to Coordinator's own leads)
 app.post('/api/ai-match-leads', async (req, res) => {
   const startTime = Date.now();
   try {
@@ -8776,7 +8850,6 @@ app.post('/api/ai-match-leads', async (req, res) => {
       scopedLeads = [];
     }
 
-    // Resolve coordinator display label for clear scope transparency
     const matchedCoord = coordinators.find(
       c =>
         c.username?.toLowerCase() === agentId.toLowerCase() ||
@@ -8819,7 +8892,6 @@ app.post('/api/ai-match-leads', async (req, res) => {
       }
     }
 
-    // If coordinator has zero assigned leads, return immediately (<10ms) in simple language
     if (scopedLeads.length === 0) {
       return res.json({
         reply: isAdminUser
@@ -8843,90 +8915,174 @@ app.post('/api/ai-match-leads', async (req, res) => {
       });
     }
 
-    // 3. Gather recent context & previous IDs
-    const recentUserTexts = Array.isArray(history)
-      ? history
-          .filter((h: any) => h && h.role === 'user' && h.text)
-          .slice(-3)
-          .map((h: any) => String(h.text))
-      : [];
-
+    // 3. Lead pool statistics for conversational count/status questions
     const prevIdSet = new Set(Array.isArray(previousLeadIds) ? previousLeadIds.map(String) : []);
-
-    // Build quick lead pool statistics for general chat questions ("how many leads I have?", etc.)
     const stageCounts: Record<string, number> = {};
     for (const l of scopedLeads) {
       const st = l.stage || 'new';
       stageCounts[st] = (stageCounts[st] || 0) + 1;
     }
 
-    // Domain synonym clusters for full CRM coverage across common hospitality/abroad recruitment trades
-    const ROLE_SYNONYM_GROUPS: Array<{
+    // Strict, non-conflating trade taxonomy!
+    // Bartender NEVER expands into Barista/Waiter; Electrician NEVER expands into Plumber/Carpenter; etc.
+    const SPECIFIC_TRADE_CLUSTERS: Array<{
+      id: string;
       triggers: string[];
       exact: string[];
       related: string[];
+      confusableExclusions?: string[];
     }> = [
       {
-        triggers: ['waitress', 'waitresses', 'waiter', 'waiters', 'steward', 'stewardess', 'hostess', 'server', 'table service'],
-        exact: ['waitress', 'waitresses', 'waiter', 'waiters', 'steward', 'stewardess', 'hostess', 'server'],
-        related: ['hospitality', 'f&b', 'food & beverage', 'barista', 'bartender', 'restaurant', 'cafe', 'coffee shop', 'hotel industry', 'banquet', 'catering', 'food service']
+        id: 'bartender',
+        triggers: ['bartender', 'bartenders', 'bartending', 'bar tender', 'mixologist', 'barman', 'barmaid', 'barback', 'bar back'],
+        exact: ['bartender', 'bartenders', 'bartending', 'bar tender', 'mixologist', 'barman', 'barmaid', 'barback', 'bar back'],
+        related: [],
+        confusableExclusions: ['barista', 'coffee maker', 'espresso']
       },
       {
-        triggers: ['hospitality', 'f&b', 'food & beverage', 'barista', 'bartender', 'hotel industry', 'restaurant', 'catering'],
-        exact: ['hospitality', 'f&b', 'food & beverage', 'barista', 'bartender', 'hotel industry', 'restaurant', 'catering', 'waitress', 'waiter', 'hostess', 'steward'],
-        related: ['cafe', 'coffee shop', 'banquet', 'food service', 'front office', 'receptionist']
+        id: 'barista',
+        triggers: ['barista', 'baristas', 'coffee maker', 'espresso'],
+        exact: ['barista', 'baristas', 'coffee maker', 'espresso'],
+        related: [],
+        confusableExclusions: ['bartender', 'bartenders', 'mixologist', 'barman', 'barmaid']
       },
       {
-        triggers: ['cook', 'cooks', 'chef', 'chefs', 'commi', 'culinary', 'baker', 'pastry', 'tandoor', 'sous chef', 'kitchen'],
-        exact: ['cook', 'cooks', 'chef', 'chefs', 'commi', 'culinary', 'baker', 'pastry', 'tandoor', 'sous chef', 'kitchen helper'],
-        related: ['kitchen', 'restaurant', 'catering', 'banquet']
+        id: 'waiter',
+        triggers: ['waiter', 'waiters', 'waitress', 'waitresses', 'steward', 'stewards', 'stewardess', 'hostess', 'food runner', 'table server', 'table service'],
+        exact: ['waiter', 'waiters', 'waitress', 'waitresses', 'steward', 'stewards', 'stewardess', 'hostess', 'food runner', 'table server', 'table service'],
+        related: []
       },
       {
-        triggers: ['nurse', 'nursing', 'gnm', 'anm', 'caregiver', 'care giver', 'caretaker', 'care taker', 'healthcare'],
-        exact: ['nurse', 'nursing', 'gnm', 'anm', 'caregiver', 'care giver', 'caretaker', 'care taker'],
-        related: ['healthcare', 'medical', 'hospital', 'clinic', 'patient care', 'midwife', 'ssw']
+        id: 'chef',
+        triggers: ['cook', 'cooks', 'chef', 'chefs', 'commi', 'commis', 'culinary', 'baker', 'pastry', 'tandoor', 'sous chef', 'line cook', 'continental chef', 'indian chef'],
+        exact: ['cook', 'cooks', 'chef', 'chefs', 'commi', 'commis', 'culinary', 'baker', 'pastry', 'tandoor', 'sous chef', 'line cook', 'continental chef', 'indian chef'],
+        related: ['kitchen helper', 'kitchen assistant']
       },
       {
-        triggers: ['driver', 'drivers', 'driving', 'chauffeur', 'heavy driver', 'light driver'],
-        exact: ['driver', 'drivers', 'driving', 'chauffeur', 'heavy driver', 'light driver', 'truck driver', 'bus driver', 'delivery driver'],
-        related: ['transport', 'rider', 'courier', 'logistics']
+        id: 'kitchen_helper',
+        triggers: ['kitchen helper', 'kitchen assistant', 'dishwasher', 'stewarding'],
+        exact: ['kitchen helper', 'kitchen assistant', 'dishwasher', 'stewarding'],
+        related: ['cook', 'commi']
       },
       {
-        triggers: ['cleaner', 'cleaning', 'housekeeping', 'house keeping', 'housekeeper', 'maid', 'nanny', 'babysitter', 'janitor'],
-        exact: ['cleaner', 'cleaning', 'housekeeping', 'house keeping', 'housekeeper', 'maid', 'nanny', 'babysitter', 'janitor', 'room attendant'],
-        related: ['attendant', 'laundry', 'domestic']
+        id: 'nurse',
+        triggers: ['nurse', 'nurses', 'nursing', 'gnm', 'anm', 'bsc nursing', 'staff nurse'],
+        exact: ['nurse', 'nurses', 'nursing', 'gnm', 'anm', 'bsc nursing', 'staff nurse'],
+        related: ['healthcare', 'medical', 'hospital', 'clinic', 'midwife']
       },
       {
-        triggers: ['cashier', 'sales', 'salesgirl', 'salesman', 'retail', 'promoter', 'merchandiser'],
-        exact: ['cashier', 'sales', 'salesgirl', 'salesman', 'sales executive', 'retail', 'promoter', 'merchandiser'],
-        related: ['supermarket', 'mall', 'customer service', 'counter', 'store']
+        id: 'caregiver',
+        triggers: ['caregiver', 'caregivers', 'care giver', 'caretaker', 'care taker', 'patient care', 'elderly care'],
+        exact: ['caregiver', 'caregivers', 'care giver', 'caretaker', 'care taker', 'patient care', 'elderly care'],
+        related: ['healthcare', 'nursing', 'ssw']
       },
       {
-        triggers: ['packer', 'packers', 'packing', 'warehouse', 'factory', 'picker', 'loader', 'storekeeper', 'store keeper'],
-        exact: ['packer', 'packers', 'packing', 'warehouse', 'factory', 'picker', 'loader', 'store keeper', 'storekeeper'],
-        related: ['helper', 'packaging', 'logistics', 'production', 'manufacturing', 'inventory']
+        id: 'driver',
+        triggers: ['driver', 'drivers', 'driving', 'chauffeur', 'heavy driver', 'light driver', 'taxi driver', 'truck driver', 'bus driver', 'delivery driver'],
+        exact: ['driver', 'drivers', 'driving', 'chauffeur', 'heavy driver', 'light driver', 'taxi driver', 'truck driver', 'bus driver', 'delivery driver'],
+        related: ['rider', 'courier']
       },
       {
-        triggers: ['security', 'guard', 'security guard', 'bouncer', 'watchman'],
-        exact: ['security', 'guard', 'security guard', 'bouncer', 'watchman'],
-        related: ['safety', 'patrol', 'cctv']
+        id: 'housekeeping',
+        triggers: ['cleaner', 'cleaners', 'cleaning', 'housekeeping', 'house keeping', 'housekeeper', 'room attendant', 'janitor', 'maid'],
+        exact: ['cleaner', 'cleaners', 'cleaning', 'housekeeping', 'house keeping', 'housekeeper', 'room attendant', 'janitor', 'maid'],
+        related: ['laundry', 'attendant']
       },
       {
-        triggers: ['receptionist', 'front office', 'front desk', 'concierge'],
-        exact: ['receptionist', 'front office', 'front desk', 'concierge'],
-        related: ['hospitality', 'customer service', 'admin', 'clerk']
+        id: 'nanny',
+        triggers: ['nanny', 'babysitter', 'baby sitter', 'childcare'],
+        exact: ['nanny', 'babysitter', 'baby sitter', 'childcare'],
+        related: []
       },
       {
-        triggers: ['electrician', 'plumber', 'technician', 'mechanic', 'welder', 'carpenter', 'mason', 'hvac', 'fitter', 'painter'],
-        exact: ['electrician', 'plumber', 'technician', 'mechanic', 'welder', 'carpenter', 'mason', 'hvac', 'ac technician', 'fitter', 'painter'],
-        related: ['maintenance', 'technical', 'construction']
+        id: 'cashier',
+        triggers: ['cashier', 'cashiers', 'cashiering', 'pos operator'],
+        exact: ['cashier', 'cashiers', 'cashiering', 'pos operator'],
+        related: []
       },
       {
-        triggers: ['teacher', 'teaching', 'tutor', 'instructor'],
-        exact: ['teacher', 'teaching', 'tutor', 'instructor'],
-        related: ['education', 'school']
+        id: 'sales',
+        triggers: ['sales', 'salesgirl', 'sales girl', 'salesman', 'sales man', 'sales executive', 'sales assistant', 'retail sales', 'promoter', 'merchandiser'],
+        exact: ['sales', 'salesgirl', 'sales girl', 'salesman', 'sales man', 'sales executive', 'sales assistant', 'retail sales', 'promoter', 'merchandiser'],
+        related: ['retail', 'supermarket', 'store', 'customer service']
+      },
+      {
+        id: 'warehouse',
+        triggers: ['warehouse', 'packer', 'packers', 'packing', 'picker', 'loader', 'storekeeper', 'store keeper', 'factory', 'packaging'],
+        exact: ['warehouse', 'packer', 'packers', 'packing', 'picker', 'loader', 'storekeeper', 'store keeper', 'factory', 'packaging'],
+        related: ['logistics', 'production', 'manufacturing', 'inventory']
+      },
+      {
+        id: 'security',
+        triggers: ['security', 'security guard', 'guard', 'bouncer', 'watchman'],
+        exact: ['security', 'security guard', 'guard', 'bouncer', 'watchman'],
+        related: ['patrol', 'cctv']
+      },
+      {
+        id: 'receptionist',
+        triggers: ['receptionist', 'front office', 'front desk', 'concierge', 'gsa', 'guest relation', 'guest relations'],
+        exact: ['receptionist', 'front office', 'front desk', 'concierge', 'gsa', 'guest relation', 'guest relations'],
+        related: ['customer service']
+      },
+      {
+        id: 'electrician',
+        triggers: ['electrician', 'electricians', 'electrical technician'],
+        exact: ['electrician', 'electricians', 'electrical technician'],
+        related: []
+      },
+      {
+        id: 'plumber',
+        triggers: ['plumber', 'plumbers', 'plumbing'],
+        exact: ['plumber', 'plumbers', 'plumbing'],
+        related: []
+      },
+      {
+        id: 'welder',
+        triggers: ['welder', 'welders', 'welding', 'fabricator'],
+        exact: ['welder', 'welders', 'welding', 'fabricator'],
+        related: []
+      },
+      {
+        id: 'carpenter',
+        triggers: ['carpenter', 'carpenters', 'carpentry'],
+        exact: ['carpenter', 'carpenters', 'carpentry'],
+        related: []
+      },
+      {
+        id: 'hvac',
+        triggers: ['hvac', 'ac technician', 'air conditioning'],
+        exact: ['hvac', 'ac technician', 'air conditioning'],
+        related: []
+      },
+      {
+        id: 'mechanic',
+        triggers: ['mechanic', 'mechanics', 'auto technician'],
+        exact: ['mechanic', 'mechanics', 'auto technician'],
+        related: []
+      },
+      {
+        id: 'mason',
+        triggers: ['mason', 'masons', 'masonry', 'tile fixer'],
+        exact: ['mason', 'masons', 'masonry', 'tile fixer'],
+        related: []
+      },
+      {
+        id: 'teacher',
+        triggers: ['teacher', 'teachers', 'teaching', 'tutor', 'instructor'],
+        exact: ['teacher', 'teachers', 'teaching', 'tutor', 'instructor'],
+        related: ['education']
+      },
+      {
+        id: 'supervisor',
+        triggers: ['supervisor', 'manager', 'captain', 'team leader'],
+        exact: ['supervisor', 'manager', 'captain', 'team leader'],
+        related: []
       }
     ];
+
+    // Umbrella hospitality cluster ONLY used when user specifically asks for "hospitality" / "f&b" / "hotel staff"
+    const HOSPITALITY_UMBRELLA_TRIGGERS = ['hospitality', 'f&b', 'food & beverage', 'food and beverage', 'hotel industry', 'hotel staff', 'restaurant staff', 'catering'];
+    const HOSPITALITY_UMBRELLA_TERMS = ['hospitality', 'f&b', 'food & beverage', 'hotel industry', 'restaurant', 'catering', 'waiter', 'waitress', 'steward', 'stewardess', 'hostess', 'food runner', 'barista', 'bartender', 'chef', 'cook', 'commi', 'front office', 'receptionist', 'gsa'];
 
     const KNOWN_COUNTRIES = [
       'kuwait', 'dubai', 'uae', 'qatar', 'oman', 'bahrain', 'saudi', 'ksa', 'japan',
@@ -8941,11 +9097,30 @@ app.post('/api/ai-match-leads', async (req, res) => {
       return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`, 'i').test(text);
     };
 
+    // Bulletproof gender detector: explicit gender words ("female waiter", "ladies only", "girl")
+    // ALWAYS override gendered job nouns ("waiter", "salesman", "barman").
     const detectGenderFromText = (text: string): 'female' | 'male' | 'any' => {
-      const wantsF = /\b(female|females|girl|girls|woman|women|lady|ladies|waitress|waitresses|maid|maids|nanny|hostess)\b/i.test(text);
-      const wantsM = /\b(male|males|boy|boys|man|men|gentleman|gentlemen|waiter|waiters)\b/i.test(text);
-      if (wantsF && !wantsM) return 'female';
-      if (wantsM && !wantsF) return 'male';
+      if (!text) return 'any';
+      if (/\b(male\s*(?:and|&|or|\/)\s*female|female\s*(?:and|&|or|\/)\s*male|both\s+gender|any\s+gender)\b/i.test(text)) {
+        return 'any';
+      }
+      const explicitNotMale = /\b(no\s+male|not\s+male|only\s+female|females?\s+only|ladies?\s+only|girls?\s+only)\b/i.test(text);
+      const explicitNotFemale = /\b(no\s+female|not\s+female|only\s+male|males?\s+only|gents?\s+only|boys?\s+only)\b/i.test(text);
+      if (explicitNotMale && !explicitNotFemale) return 'female';
+      if (explicitNotFemale && !explicitNotMale) return 'male';
+
+      const cleanedForExplicit = text.replace(/\bnot\s+(?:male|female)\b/gi, '');
+      const explicitF = /\b(female|females|girl|girls|woman|women|lady|ladies)\b/i.test(cleanedForExplicit);
+      const explicitM = /\b(male|males|boy|boys|man|men|gentleman|gentlemen|gents)\b/i.test(cleanedForExplicit);
+      if (explicitF && !explicitM) return 'female';
+      if (explicitM && !explicitF) return 'male';
+      if (explicitF && explicitM) return 'any';
+
+      // No explicit gender adjective: check inherently gendered job nouns
+      const nounF = /\b(waitress|waitresses|hostess|maid|maids|nanny|salesgirl|salesgirls|barmaid)\b/i.test(text);
+      const nounM = /\b(waiter|waiters|salesman|salesmen|watchman|barman)\b/i.test(text);
+      if (nounF && !nounM) return 'female';
+      if (nounM && !nounF) return 'male';
       return 'any';
     };
 
@@ -8954,22 +9129,28 @@ app.post('/api/ai-match-leads', async (req, res) => {
       'from', 'with', 'who', 'have', 'has', 'can', 'the', 'and', 'or', 'to', 'of', 'only', 'leads',
       'lead', 'candidate', 'candidates', 'job', 'work', 'please', 'pls', 'check', 'my', 'your', 'are',
       'all', 'list', 'full', 'female', 'females', 'male', 'males', 'girl', 'girls', 'boy', 'boys',
-      'woman', 'women', 'man', 'men', 'under', 'above', 'below', 'age', 'years', 'year', 'yr', 'yrs',
-      'stage', 'active', 'no', 'not', 'lost', 'remove', 'without', 'except', 'now', 'also', 'more', 'worker'
+      'woman', 'women', 'man', 'men', 'lady', 'ladies', 'gents', 'under', 'above', 'below', 'age',
+      'years', 'year', 'yr', 'yrs', 'stage', 'active', 'no', 'not', 'lost', 'remove', 'without',
+      'except', 'now', 'also', 'more', 'worker', 'workers', 'staff', 'looking', 'search', 'required',
+      'need', 'should', 'be', 'must', 'similar', 'related'
     ]);
 
     const ai = getGemini();
     let intent: 'casual_or_count' | 'search' = 'search';
     let casualReply = '';
     let aiJobSummary = jobSummaryText || userMessage.slice(0, 80) || 'Candidate Match';
-    let requiredGender: 'female' | 'male' | 'any' = detectGenderFromText(`${userMessage} ${jobSummaryText}`);
+    const deterministicGender = detectGenderFromText(`${userMessage} ${jobSummaryText}`);
+    let requiredGender: 'female' | 'male' | 'any' = deterministicGender;
     let exactRoleTerms: string[] = [];
     let relatedRoleTerms: string[] = [];
+    let excludeRoleTerms: string[] = [];
+    let allowRelatedRoles = /\b(related|similar|equivalent|or any|or hospitality)\b/i.test(userMessage);
     let targetCountries: string[] = [];
     let targetOrigins: string[] = [];
     let minAge = 0;
     let maxAge = 0;
     let excludeLost = false;
+    let excludeWon = false;
     let mustHaveKeywords: string[] = [];
     let filterPreviousOnly = false;
     let isSimulatedResult = false;
@@ -8981,30 +9162,36 @@ app.post('/api/ai-match-leads', async (req, res) => {
           .join('\n')
       : '';
 
-    // 4. Phase 1: Fast Gemini intent & filter extractor (text -> flash-lite ~0.6s, image -> 4-hydrogen ~1.5s)
-    // Never filters or caps candidate IDs! Extracts structured search criteria so 100% of matching leads are returned.
+    // 4. Phase 1: Gemini 4 Hydrogen Deep Intent & Strict Criteria Extractor (via Interactions API)
     if (ai) {
       try {
-        const systemInstruction = `You are a fast CRM search translator for consultancy staff. Talk in VERY SIMPLE broken English (friendly WhatsApp style).
-TASK: Understand what the user wants from their message (plus any job photo / active job / recent chat context) and return clean JSON search filters.
+        const systemInstruction = `You are the senior recruitment search brain for Career Growth Placement (CGP).
+TASK: Understand the recruiter's exact request (plus any uploaded job flyer image, selected job, or chat history) and return strict JSON search criteria.
 
-RULES:
-1. If user only says greeting/thanks ("hi", "hello", "ok", "thanks") OR asks a count/status question about their CRM leads ("how many leads I have?", "how many won leads?") without asking to list candidates, set "intent": "casual_or_count" and write "casualReply" in 1-2 short simple broken-English sentences using the exact Stage numbers provided.
+CRITICAL ACCURACY RULES:
+1. If user only says greeting/thanks ("hi", "hello", "ok", "thanks") OR asks a count question ("how many leads I have?", "how many won leads?") without asking to show/list candidates, set "intent": "casual_or_count" and write "casualReply" in 1-2 short friendly broken-English sentences using the exact Stage numbers provided.
 2. Otherwise set "intent": "search".
-3. Extract ALL relevant job role keywords and common CRM synonyms:
-   - exactRoleTerms: main job words (e.g. for waitress -> ["waitress", "waiter", "hostess", "steward"]; for cook -> ["cook", "chef", "commi", "culinary"]). Keep array empty [] if user did not specify any job role (like "show my kuwait leads").
-   - relatedRoleTerms: closely related CRM position categories (e.g. for waitress -> ["hospitality", "barista", "f&b", "restaurant", "hotel", "cafe"]; NEVER include "general", "sales", "teacher", or unrelated jobs).
-4. Extract requiredGender ("female", "male", or "any"). If query mentions waitress/hostess/girl/lady/female -> "female".
-5. Extract countries (if asked, e.g. ["kuwait"]), origins/cities (if asked, e.g. ["darjeeling"]), minAge / maxAge (0 if not mentioned), excludeLost (true ONLY if user says "no lost", "active only", "hide lost"; default false so full list is returned!), mustHaveKeywords (if user asks specific requirement like "passport", "english", "taj hotel").
-6. Set filterPreviousOnly = true ONLY when user is narrowing the previous list (e.g. "only from Darjeeling", "remove lost from this list", "under 25 only") AND NOT starting a brand new job search.
-7. NEVER write fancy corporate English.`;
+3. STRICT ROLE PRECISION — NEVER MIX DISTINCT TRADES:
+   - If user asks for "bartender", exactRoleTerms MUST ONLY be ["bartender", "bartending", "mixologist", "barman", "barmaid"]. NEVER include "barista", "waiter", "waitress", or "hospitality"! Put ["barista"] in excludeRoleTerms.
+   - If user asks for "barista", exactRoleTerms MUST ONLY be ["barista", "coffee maker", "espresso"]. Put ["bartender"] in excludeRoleTerms.
+   - If user asks for "waiter" or "waitress", NEVER put "barista" or "cook" or "chef" in exactRoleTerms!
+   - If user asks for "electrician", NEVER put "plumber" or "carpenter" in exactRoleTerms!
+   - If user asks for "female candidate" or "male candidate" with NO specific job role, leave exactRoleTerms = [] and relatedRoleTerms = []!
+   - Set "allowRelatedRoles": true ONLY if the user explicitly asks for broad/related roles (like "hospitality", "F&B", "bartender or related", "cook or kitchen helper"). If user asks for a specific role ("bartender", "nurse", "female waiter"), set allowRelatedRoles = false!
+4. STRICT GENDER PRECISION:
+   - Set requiredGender to "female" whenever female/girl/lady/woman/waitress/hostess/maid/nanny is requested (even "female waiter" -> "female"!).
+   - Set requiredGender to "male" whenever male/boy/man/gent/waiter is requested (unless female is also requested).
+   - Set requiredGender to "any" ONLY when no gender is specified OR user explicitly asks for both male and female.
+5. FRESH SEARCH VS FOLLOW-UP:
+   - Set filterPreviousOnly = true ONLY if user explicitly narrows the previous list (e.g., "from Darjeeling only", "under 25 from these", "hide lost").
+   - If user asks a new search ("female candidate", "now show barista", "waitress"), set filterPreviousOnly = false and do NOT copy old job roles from chat history!`;
 
         const parserPrompt = `Scope: ${isAdminUser ? `All CRM Leads (${scopedLeads.length} active)` : `ONLY ${scopeOwnerName}'s own leads (${scopedLeads.length} total)`}
 Stage summary: new=${stageCounts.new || 0}, in_discussion=${(stageCounts.in_discussion || 0) + (stageCounts.negotiating || 0)}, strong=${stageCounts.strong_opportunity || 0}, office_visited=${stageCounts.office_visited || 0}, won=${stageCounts.won || 0}, cold=${stageCounts.cold_leads || 0}, lost=${stageCounts.lost || 0}
 ${jobSummaryText ? `Selected Active Job: ${jobSummaryText}\n` : ''}${historyLines ? `Recent chat:\n${historyLines}\n` : ''}Previous matched list count: ${prevIdSet.size}
 User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candidates for this job photo' : 'Hi')}"`;
 
-        const parts: any[] = [];
+        const inputPayload: any[] = [];
         if (attachedImageDataUrl) {
           let base64Data = attachedImageDataUrl;
           let mimeType = 'image/png';
@@ -9015,60 +9202,76 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
             if (mimeMatch) mimeType = mimeMatch[1];
           }
           if (base64Data) {
-            parts.push({ inlineData: { mimeType, data: base64Data } });
+            inputPayload.push({ type: 'image', mime_type: mimeType, data: base64Data });
           }
         }
-        parts.push({ text: parserPrompt });
+        inputPayload.push({ type: 'text', text: parserPrompt });
 
-        const fastModel = attachedImageDataUrl ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-        const fastThinking = attachedImageDataUrl ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
-
-        const parseRes = await safeGenerateContent(ai, {
-          model: fastModel,
-          contents: { parts },
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: fastThinking },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                intent: { type: Type.STRING },
-                casualReply: { type: Type.STRING },
-                jobSummary: { type: Type.STRING },
-                requiredGender: { type: Type.STRING },
-                exactRoleTerms: { type: Type.ARRAY, items: { type: Type.STRING } },
-                relatedRoleTerms: { type: Type.ARRAY, items: { type: Type.STRING } },
-                countries: { type: Type.ARRAY, items: { type: Type.STRING } },
-                origins: { type: Type.ARRAY, items: { type: Type.STRING } },
-                minAge: { type: Type.INTEGER },
-                maxAge: { type: Type.INTEGER },
-                excludeLost: { type: Type.BOOLEAN },
-                mustHaveKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-                filterPreviousOnly: { type: Type.BOOLEAN }
-              },
-              required: ['intent', 'jobSummary', 'requiredGender', 'exactRoleTerms', 'relatedRoleTerms']
-            }
+        const parsedIntent = await safeInteractionJson<any>(ai, {
+          model: attachedImageDataUrl ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite',
+          fallbackModels: attachedImageDataUrl ? ['gemini-3.5-flash-lite'] : ['gemini-4-hydrogen'],
+          input: inputPayload.length === 1 ? parserPrompt : inputPayload,
+          systemInstruction,
+          thinkingLevel: attachedImageDataUrl ? 'low' : 'minimal',
+          schema: {
+            type: 'object',
+            properties: {
+              intent: { type: 'string' },
+              casualReply: { type: 'string' },
+              jobSummary: { type: 'string' },
+              requiredGender: { type: 'string' },
+              exactRoleTerms: { type: 'array', items: { type: 'string' } },
+              relatedRoleTerms: { type: 'array', items: { type: 'string' } },
+              excludeRoleTerms: { type: 'array', items: { type: 'string' } },
+              allowRelatedRoles: { type: 'boolean' },
+              countries: { type: 'array', items: { type: 'string' } },
+              origins: { type: 'array', items: { type: 'string' } },
+              minAge: { type: 'integer' },
+              maxAge: { type: 'integer' },
+              excludeLost: { type: 'boolean' },
+              excludeWon: { type: 'boolean' },
+              mustHaveKeywords: { type: 'array', items: { type: 'string' } },
+              filterPreviousOnly: { type: 'boolean' }
+            },
+            required: ['intent', 'jobSummary', 'requiredGender', 'exactRoleTerms', 'relatedRoleTerms', 'allowRelatedRoles']
           }
         });
 
-        if (parseRes?.text) {
-          const p = JSON.parse(parseRes.text.trim());
-          intent = String(p.intent || '').toLowerCase() === 'casual_or_count' ? 'casual_or_count' : 'search';
-          casualReply = String(p.casualReply || '').trim();
-          if (p.jobSummary) aiJobSummary = String(p.jobSummary).trim();
-          const gVal = String(p.requiredGender || '').toLowerCase();
-          if (gVal === 'female' || gVal === 'male' || gVal === 'any') requiredGender = gVal;
-          exactRoleTerms = Array.isArray(p.exactRoleTerms) ? p.exactRoleTerms.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean) : [];
-          relatedRoleTerms = Array.isArray(p.relatedRoleTerms) ? p.relatedRoleTerms.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean) : [];
-          targetCountries = Array.isArray(p.countries) ? p.countries.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean) : [];
-          targetOrigins = Array.isArray(p.origins) ? p.origins.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean) : [];
-          minAge = Number(p.minAge) > 0 ? Number(p.minAge) : 0;
-          maxAge = Number(p.maxAge) > 0 ? Number(p.maxAge) : 0;
-          excludeLost = Boolean(p.excludeLost);
-          mustHaveKeywords = Array.isArray(p.mustHaveKeywords) ? p.mustHaveKeywords.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean) : [];
-          filterPreviousOnly = Boolean(p.filterPreviousOnly) && prevIdSet.size > 0 && !attachedImageDataUrl && !jobId;
+        intent = String(parsedIntent.intent || '').toLowerCase() === 'casual_or_count' ? 'casual_or_count' : 'search';
+        casualReply = String(parsedIntent.casualReply || '').trim();
+        if (parsedIntent.jobSummary) aiJobSummary = String(parsedIntent.jobSummary).trim();
+        const gVal = String(parsedIntent.requiredGender || '').toLowerCase();
+        if (gVal === 'female' || gVal === 'male') {
+          requiredGender = gVal;
+        } else if (gVal === 'any' && deterministicGender === 'any') {
+          requiredGender = 'any';
         }
+        exactRoleTerms = Array.isArray(parsedIntent.exactRoleTerms)
+          ? parsedIntent.exactRoleTerms.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        relatedRoleTerms = Array.isArray(parsedIntent.relatedRoleTerms)
+          ? parsedIntent.relatedRoleTerms.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        excludeRoleTerms = Array.isArray(parsedIntent.excludeRoleTerms)
+          ? parsedIntent.excludeRoleTerms.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        if (typeof parsedIntent.allowRelatedRoles === 'boolean') {
+          allowRelatedRoles = allowRelatedRoles || parsedIntent.allowRelatedRoles;
+        }
+        targetCountries = Array.isArray(parsedIntent.countries)
+          ? parsedIntent.countries.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        targetOrigins = Array.isArray(parsedIntent.origins)
+          ? parsedIntent.origins.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        minAge = Number(parsedIntent.minAge) > 0 ? Number(parsedIntent.minAge) : 0;
+        maxAge = Number(parsedIntent.maxAge) > 0 ? Number(parsedIntent.maxAge) : 0;
+        excludeLost = Boolean(parsedIntent.excludeLost);
+        excludeWon = Boolean(parsedIntent.excludeWon);
+        mustHaveKeywords = Array.isArray(parsedIntent.mustHaveKeywords)
+          ? parsedIntent.mustHaveKeywords.map((x: any) => String(x).toLowerCase().trim()).filter(Boolean)
+          : [];
+        filterPreviousOnly = Boolean(parsedIntent.filterPreviousOnly) && prevIdSet.size > 0 && !attachedImageDataUrl && !jobId;
       } catch (parseErr) {
         console.warn('[AI Matcher Chat] Gemini intent parser fallback to deterministic parser:', parseErr);
         isSimulatedResult = true;
@@ -9077,7 +9280,6 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       isSimulatedResult = true;
     }
 
-    // Deterministic fallback & safety merge so synonyms/countries/age are always caught even if Gemini is unavailable
     const fallbackTextSource = `${userMessage} ${jobSummaryText}`.toLowerCase();
     if (isSimulatedResult) {
       const isGreetingOrCount =
@@ -9113,7 +9315,7 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       });
     }
 
-    // Extract deterministic country/age/keyword signals cleanly if not already captured
+    // Deterministic country/age/lost safeguards
     if (targetCountries.length === 0) {
       for (const c of KNOWN_COUNTRIES) {
         if (hasTerm(fallbackTextSource, c)) targetCountries.push(c);
@@ -9121,6 +9323,9 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
     }
     if (!excludeLost && /\b(no lost|hide lost|exclude lost|active only|active stage only|not lost)\b/i.test(userMessage)) {
       excludeLost = true;
+    }
+    if (!excludeWon && /\b(no won|exclude won|not won|available only)\b/i.test(userMessage)) {
+      excludeWon = true;
     }
     if (!maxAge) {
       const mUnder = userMessage.match(/\b(?:under|below|max|less than)\s*(\d{2})\b/i);
@@ -9131,44 +9336,73 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       if (mAbove) minAge = Number(mAbove[1]);
     }
 
-    // Merge exact + related role terms with our curated ROLE_SYNONYM_GROUPS so full CRM matches are guaranteed
+    // Curated strict role expansion — NEVER mix bartender with barista or unrelated hospitality!
     const exactRoleSet = new Set<string>(exactRoleTerms.filter(t => t.length >= 2 && !stopWords.has(t)));
-    const relatedRoleSet = new Set<string>(relatedRoleTerms.filter(t => t.length >= 2 && !stopWords.has(t)));
+    const relatedRoleSet = new Set<string>(
+      allowRelatedRoles ? relatedRoleTerms.filter(t => t.length >= 2 && !stopWords.has(t)) : []
+    );
+    const excludeRoleSet = new Set<string>(excludeRoleTerms.filter(t => t.length >= 2));
 
-    // Remove generic country tokens if Gemini accidentally put country names into role arrays
     const countrySet = new Set(targetCountries.map(c => c.toLowerCase()));
     for (const c of countrySet) {
       exactRoleSet.delete(c);
       relatedRoleSet.delete(c);
     }
 
-    // Add raw non-stop, non-country search tokens from the current message/job if exactRoleSet is still empty
-    if (exactRoleSet.size === 0 && !filterPreviousOnly) {
+    const isPureGenderOrMetaQuery =
+      !attachedImageDataUrl &&
+      !jobId &&
+      exactRoleSet.size === 0 &&
+      fallbackTextSource
+        .split(/[^a-z0-9&]+/)
+        .filter(t => t.length >= 2 && !stopWords.has(t) && !countrySet.has(t) && !KNOWN_COUNTRIES.includes(t)).length === 0;
+
+    if (exactRoleSet.size === 0 && !filterPreviousOnly && !isPureGenderOrMetaQuery) {
       const rawTokens = fallbackTextSource
         .split(/[^a-z0-9&]+/)
         .filter(t => t.length >= 2 && !stopWords.has(t) && !countrySet.has(t) && !KNOWN_COUNTRIES.includes(t));
       for (const t of rawTokens) exactRoleSet.add(t);
     }
 
-    // Expand synonyms based on triggers present in userMessage/jobSummaryText/exactRoleSet
+    // Match user query against our separated SPECIFIC_TRADE_CLUSTERS
     const triggerSource = `${fallbackTextSource} ${Array.from(exactRoleSet).join(' ')}`;
-    for (const grp of ROLE_SYNONYM_GROUPS) {
+    const matchedSpecificClusterIds = new Set<string>();
+    for (const grp of SPECIFIC_TRADE_CLUSTERS) {
       if (grp.triggers.some(t => hasTerm(triggerSource, t))) {
+        matchedSpecificClusterIds.add(grp.id);
         grp.exact.forEach(t => exactRoleSet.add(t));
-        grp.related.forEach(t => relatedRoleSet.add(t));
+        if (allowRelatedRoles) {
+          grp.related.forEach(t => relatedRoleSet.add(t));
+        }
+        (grp.confusableExclusions || []).forEach(ex => {
+          // Only exclude confusable trade if user did NOT explicitly ask for it!
+          if (!hasTerm(triggerSource, ex)) {
+            excludeRoleSet.add(ex);
+            exactRoleSet.delete(ex);
+            relatedRoleSet.delete(ex);
+          }
+        });
       }
     }
-    // Ensure exact terms take precedence over related terms
-    for (const ex of exactRoleSet) {
-      relatedRoleSet.delete(ex);
+
+    // Activate broad hospitality umbrella ONLY if user asked for hospitality/F&B directly (without pinning a specific sub-trade)
+    if (
+      matchedSpecificClusterIds.size === 0 &&
+      HOSPITALITY_UMBRELLA_TRIGGERS.some(t => hasTerm(triggerSource, t))
+    ) {
+      HOSPITALITY_UMBRELLA_TERMS.forEach(t => exactRoleSet.add(t));
     }
 
-    // Filter out noisy overly-broad words from relatedRoleSet
-    for (const noisy of ['general', 'worker', 'staff', 'job', 'experience', 'hotel']) {
+    for (const ex of exactRoleSet) {
+      relatedRoleSet.delete(ex);
+      excludeRoleSet.delete(ex);
+    }
+    for (const noisy of ['general', 'worker', 'staff', 'job', 'experience', 'hotel', 'candidate', 'candidates']) {
+      exactRoleSet.delete(noisy);
       relatedRoleSet.delete(noisy);
     }
 
-    // 5. Phase 2: Instant 100%-Pool Deterministic Matching & Ranking across ALL scopedLeads (NO truncation!)
+    // 5. Phase 2A: Clean Deterministic Pre-Filter across ALL scopedLeads (Zero truncation!)
     const candidatePool = filterPreviousOnly
       ? scopedLeads.filter(l => prevIdSet.has(l.id))
       : scopedLeads;
@@ -9207,15 +9441,17 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       lost: 'Lost'
     };
 
-    type ScoredCandidate = {
+    type PreCandidate = {
       lead: Lead;
       rawScore: number;
       hasExactRoleHit: boolean;
       matchesCountry: boolean;
       matchedTermLabel: string;
+      genderNote: 'verified' | 'inferred';
     };
 
-    const rawMatchesList: ScoredCandidate[] = [];
+    const preCandidates: PreCandidate[] = [];
+    const skippedConfusableCounts: Record<string, number> = {};
 
     for (const lead of candidatePool) {
       const gRaw = String(lead.gender || '').trim().toUpperCase();
@@ -9228,60 +9464,77 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       const notesAndCv = `${remarksStr} ${lead.cvTextContent || ''}`;
       const allSearchable = `${lead.name || ''} ${posProjTags} ${expStr} ${lead.country || ''} ${lead.origin || ''} ${lead.qualification || ''} ${notesAndCv}`;
 
-      // Strict gender guarantee (when user wants female or male)
+      // Strict deterministic gender pre-filter (plus deterministic male-typo guard & Stage 2B AI check)
+      const CLEAR_MALE_FIRST_NAMES = new Set([
+        'rajesh', 'ronit', 'prayoj', 'shelton', 'abinash', 'anmol', 'karan', 'mintu',
+        'rahul', 'rohit', 'amit', 'sumit', 'ajay', 'vijay', 'sanjay', 'suresh', 'ramesh',
+        'manish', 'prakash', 'bikash', 'vikash', 'deepak', 'dipak', 'nishant', 'bishwo',
+        'sachin', 'arjun', 'roshan', 'pawan', 'sujan', 'suraj', 'subash', 'subham',
+        'shubham', 'ankit', 'akash', 'abhishek', 'aditya', 'ashish', 'ayush', 'bimal',
+        'bishal', 'diwas', 'dipen', 'subhankar', 'nawadeep', 'ajraj', 'sanjok', 'rojan',
+        'musarraf', 'chandra', 'bibek', 'prabin'
+      ]);
+      const firstToken = String(lead.name || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
+      const hasUnambiguousMaleNote = /\b(his\s+wife|he\s+is|he\s+will|he\s+has|he\s+wants|for\s+his\s+son|only\s+male\s+can\s+apply)\b/i.test(remarksStr);
+
+      let genderNote: 'verified' | 'inferred' = 'verified';
       if (requiredGender === 'female') {
         if (isM) continue;
-        if (!isF) {
-          // For "Not defined"/blank gender, allow only if profile explicitly states female/waitress/hostess/maid/nanny
-          if (!/\b(female|waitress|waitresses|hostess|maid|nanny|girl|lady|ladies)\b/i.test(`${posProjTags} ${expStr} ${remarksStr}`)) {
-            continue;
-          }
+        if (isF) {
+          // Catch obvious CRM gender typos (male names or unambiguous male sentences labeled F/FEMALE)
+          if (CLEAR_MALE_FIRST_NAMES.has(firstToken) || hasUnambiguousMaleNote) continue;
+        } else {
+          // For "Not defined" / blank gender: ONLY allow if position explicitly states female trade AND zero male cues
+          const strictlyFemalePos = /\b(waitress|waitresses|hostess|maid|maids|nanny|salesgirl|sales girl|barmaid)\b/i.test(`${lead.position || ''} ${expStr}`);
+          const hasMaleCue = /\b(he|him|his|mr\.?|boy|male|waiter|salesman|barman)\b/i.test(`${lead.position || ''} ${expStr} ${remarksStr}`);
+          if (!strictlyFemalePos || hasMaleCue || CLEAR_MALE_FIRST_NAMES.has(firstToken)) continue;
+          genderNote = 'inferred';
         }
       } else if (requiredGender === 'male') {
         if (isF) continue;
         if (!isM) {
-          if (!/\b(male|waiter|waiters|man|boy|gentleman)\b/i.test(`${posProjTags} ${expStr} ${remarksStr}`)) {
-            continue;
-          }
+          const strictlyMalePos = /\b(waiter|waiters|salesman|sales man|barman|watchman)\b/i.test(`${lead.position || ''} ${expStr}`);
+          const hasFemaleCue = /\b(she|her|hers|mrs\.?|ms\.?|miss|girl|female|waitress|salesgirl|hostess)\b/i.test(`${lead.position || ''} ${expStr} ${remarksStr}`);
+          if (!strictlyMalePos || hasFemaleCue) continue;
+          genderNote = 'inferred';
         }
       }
 
-      // Stage exclusion if explicitly requested
       if (excludeLost && lead.stage === 'lost') continue;
+      if (excludeWon && lead.stage === 'won') continue;
 
-      // Age constraint check
       const ageNum = parseInt(String(lead.age || ''), 10);
       if (minAge > 0 && (isNaN(ageNum) || ageNum < minAge)) continue;
       if (maxAge > 0 && (isNaN(ageNum) || ageNum > maxAge)) continue;
 
-      // Origin / hometown constraint check
       if (targetOrigins.length > 0) {
         const originTargetText = `${lead.origin || ''} ${remarksStr} ${lead.cvTextContent || ''}`;
         if (!targetOrigins.some(orig => hasTerm(originTargetText, orig))) continue;
       }
 
-      // Extra mandatory keywords (e.g. "passport", "english", "taj")
       if (mustHaveKeywords.length > 0) {
         const everyKwOk = mustHaveKeywords.every(kw => hasTerm(allSearchable, kw));
         if (!everyKwOk) continue;
       }
 
-      // Role scoring across exact + related terms
       let roleScore = 0;
       let hasExactRoleHit = false;
+      let hasPosOrExpHit = false;
       let matchedTermLabel = '';
 
       for (const term of exactRoleSet) {
         if (hasTerm(posProjTags, term)) {
-          roleScore += 60;
+          roleScore += 65;
           hasExactRoleHit = true;
+          hasPosOrExpHit = true;
           if (!matchedTermLabel) matchedTermLabel = term;
         } else if (hasTerm(expStr, term)) {
-          roleScore += 48;
+          roleScore += 52;
           hasExactRoleHit = true;
+          hasPosOrExpHit = true;
           if (!matchedTermLabel) matchedTermLabel = term;
         } else if (hasTerm(notesAndCv, term)) {
-          roleScore += 32;
+          roleScore += 28;
           hasExactRoleHit = true;
           if (!matchedTermLabel) matchedTermLabel = term;
         }
@@ -9289,21 +9542,46 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
 
       for (const term of relatedRoleSet) {
         if (hasTerm(posProjTags, term)) {
-          roleScore += 32;
+          roleScore += 28;
+          hasPosOrExpHit = true;
           if (!matchedTermLabel) matchedTermLabel = term;
         } else if (hasTerm(expStr, term)) {
-          roleScore += 24;
+          roleScore += 20;
+          hasPosOrExpHit = true;
           if (!matchedTermLabel) matchedTermLabel = term;
         } else if (hasTerm(notesAndCv, term)) {
-          roleScore += 12;
+          roleScore += 10;
           if (!matchedTermLabel) matchedTermLabel = term;
         }
       }
 
-      // If role criteria exist and candidate does not match any exact or related role term, skip
-      if (hasRoleCriteria && roleScore === 0) continue;
+      // Guard against notes-only stray mentions when candidate's own Position is a different specific trade (e.g. Sales / Driver / Security)
+      if (hasRoleCriteria && roleScore > 0 && !hasPosOrExpHit) {
+        const leadPosLower = String(lead.position || '').trim().toLowerCase();
+        const isGenericBucket =
+          !leadPosLower ||
+          ['hospitality', 'f&b', 'food & beverage', 'general openings', 'general applicant', 'ssw', 'hotel industry', 'not defined', 'n/a'].includes(leadPosLower);
+        if (!isGenericBucket) {
+          roleScore = 0;
+        }
+      }
 
-      // Country match evaluation
+      if (hasRoleCriteria && roleScore === 0) {
+        // Track skipped confusable trade hits (e.g. Baristas skipped when user searched Bartender) for transparent AI explanation
+        for (const ex of excludeRoleSet) {
+          if (hasTerm(`${lead.position || ''} ${expStr}`, ex)) {
+            skippedConfusableCounts[ex] = (skippedConfusableCounts[ex] || 0) + 1;
+          }
+        }
+        continue;
+      }
+
+      // If candidate matched a confusable role ONLY and NOT the exact requested role, skip
+      if (hasRoleCriteria && !hasExactRoleHit && excludeRoleSet.size > 0) {
+        const hitsExcluded = Array.from(excludeRoleSet).some(ex => hasTerm(`${lead.position || ''} ${expStr}`, ex));
+        if (hitsExcluded) continue;
+      }
+
       const countryText = `${lead.country || ''} ${lead.project || ''} ${expStr} ${remarksStr} ${lead.cvTextContent || ''}`;
       const matchesCountry =
         countrySet.size > 0 && Array.from(countrySet).some(c => hasTerm(countryText, c));
@@ -9314,7 +9592,6 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
 
       if (!hasFilterCriteria) continue;
 
-      // Quality & stage ranking bonuses
       let totalScore = roleScore;
       if (matchesCountry) totalScore += 40;
       if (isF && requiredGender === 'female') totalScore += 15;
@@ -9327,23 +9604,22 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       }
       if (lead.cvTextContent) totalScore += 4;
 
-      rawMatchesList.push({
+      preCandidates.push({
         lead,
         rawScore: totalScore,
         hasExactRoleHit,
         matchesCountry,
-        matchedTermLabel
+        matchedTermLabel,
+        genderNote
       });
     }
 
-    // Smart country narrowing ONLY when targetCountries were specified WITH role terms:
-    // If >= 8 candidates match the requested country explicitly, keep requested-country + blank/General-country candidates
-    // (excludes candidates strictly locked to other unrelated countries like Japan/Europe).
-    let finalScored = rawMatchesList;
+    // Smart country narrowing when both country and role were requested
+    let filteredCandidates = preCandidates;
     if (countrySet.size > 0 && hasRoleCriteria) {
-      const explicitCountryCount = rawMatchesList.filter(x => x.matchesCountry).length;
+      const explicitCountryCount = preCandidates.filter(x => x.matchesCountry).length;
       if (explicitCountryCount >= 8) {
-        finalScored = rawMatchesList.filter(x => {
+        filteredCandidates = preCandidates.filter(x => {
           if (x.matchesCountry) return true;
           const lc = String(x.lead.country || '').trim().toLowerCase();
           return !lc || lc === 'not defined' || lc === 'n/a' || lc === 'general' || lc === 'other';
@@ -9351,8 +9627,8 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       }
     }
 
-    // Sort: requested country first -> exact role match first -> totalScore descending -> newest first
-    finalScored.sort((a, b) => {
+    // Pre-sort by priority before sending to Gemini Stage-2 Brain
+    filteredCandidates.sort((a, b) => {
       if (countrySet.size > 0 && a.matchesCountry !== b.matchesCountry) {
         return a.matchesCountry ? -1 : 1;
       }
@@ -9365,48 +9641,206 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       return new Date(b.lead.createdAt || 0).getTime() - new Date(a.lead.createdAt || 0).getTime();
     });
 
-    // Return FULL list by default (generous safety cap 500 covers every match cleanly)
+    // 6. Phase 2B: Gemini 4 Hydrogen Smart Candidate Verification Brain!
+    // Evaluates real role relevance (no accidental remarks mentions or barista/bartender confusion)
+    // AND catches CRM gender entry mistakes (e.g. male names/pronouns accidentally labeled F/FEMALE).
+    const aiScoreMap = new Map<string, { score: number; reason: string }>();
+    const aiRejectedIds = new Set<string>();
+    let aiAuditApplied = false;
+
+    const toCompactProfile = (item: PreCandidate) => {
+      const l = item.lead;
+      const notes = [l.remarks1, l.remarks2, l.remarks3, l.adminRemarks, l.cvTextContent]
+        .filter(Boolean)
+        .join(' | ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 220);
+      return {
+        id: l.id,
+        name: l.name,
+        gender: l.gender || 'Not defined',
+        age: l.age || '',
+        country: l.country || '',
+        origin: l.origin || '',
+        stage: l.stage || 'new',
+        position: l.position || '',
+        experience: String(l.experience || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+        project: l.project || '',
+        notes
+      };
+    };
+
+    if (ai && filteredCandidates.length > 0) {
+      try {
+        const searchSummaryForJudge = `User query: "${userMessage || aiJobSummary}"
+Job summary: "${aiJobSummary}"
+Required gender: "${requiredGender}"
+Exact roles sought: ${exactRoleSet.size > 0 ? Array.from(exactRoleSet).join(', ') : '(any role matching filters)'}
+Excluded/confusable roles: ${excludeRoleSet.size > 0 ? Array.from(excludeRoleSet).join(', ') : 'none'}
+Target countries: ${targetCountries.length > 0 ? targetCountries.join(', ') : 'any'}`;
+
+        if (filteredCandidates.length <= 80) {
+          // Single fast full-evaluation call for up to 80 candidates (3.5-flash-lite low thinking ~2-5s, with 4-hydrogen fallback)
+          const evalRes = await safeInteractionJson<{
+            decisions: Array<{ id: string; isMatch: boolean; score: number; reason: string }>;
+          }>(ai, {
+            model: 'gemini-3.5-flash-lite',
+            fallbackModels: ['gemini-4-hydrogen'],
+            thinkingLevel: 'low',
+            systemInstruction: `You are an expert human-level recruitment auditor at Career Growth Placement.
+Evaluate every candidate strictly and honestly against the search request:
+1. TRADE ACCURACY:
+   - Never confuse distinct professions! E.g. Bartender ≠ Barista (alcohol bar vs coffee shop), Waiter/Waitress ≠ Cook/Chef, Cashier ≠ Salesman, Electrician ≠ Plumber.
+   - Check position, experience, AND notes together! If a candidate's position/experience is Sales or Warehouse and the role word only appears in notes as an unrelated admin remark (like "was coordinating with Anjali for bartender" or "not interested"), set isMatch = false!
+   - Conversely, if position is "Hospitality" or "General openings" AND experience/notes confirm they actually worked in or qualify for the exact requested role, set isMatch = true!
+2. STRICT GENDER ACCURACY:
+   - If requiredGender is "female": Reject any male candidate, AND ALSO reject candidates whose CRM gender was wrongly typed as F/FEMALE when their name is unmistakably male or notes clearly describe a male ("he is from Goa", "his wife", "for his son"). Note: keep clearly female candidates even if coordinator made an ESL "his/him" typo.
+   - If requiredGender is "male": Reject any female candidate or unmistakably female profile mistakenly marked M/MALE.
+3. SCORING & HONEST 1-LINE REASON:
+   - Only kept candidates (isMatch: true) get score 60-99 (lost stage max 74; top exact experienced active leads 90-99). Rejected candidates get score 0.
+   - Write a crisp 1-line reason quoting ONLY verified facts from the candidate's record.`,
+            input: `${searchSummaryForJudge}\n\nCandidates to judge:\n${JSON.stringify(filteredCandidates.map(toCompactProfile))}`,
+            schema: {
+              type: 'object',
+              properties: {
+                decisions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      isMatch: { type: 'boolean' },
+                      score: { type: 'integer' },
+                      reason: { type: 'string' }
+                    },
+                    required: ['id', 'isMatch', 'score', 'reason']
+                  }
+                }
+              },
+              required: ['decisions']
+            }
+          });
+
+          aiAuditApplied = true;
+          for (const dec of evalRes?.decisions || []) {
+            if (!dec?.id) continue;
+            if (!dec.isMatch) {
+              aiRejectedIds.add(String(dec.id));
+            } else {
+              aiScoreMap.set(String(dec.id), {
+                score: Math.min(99, Math.max(60, Number(dec.score) || 82)),
+                reason: String(dec.reason || '').trim()
+              });
+            }
+          }
+        } else {
+          // Single fast audit call for up to top 200 candidates returning ONLY bad IDs to drop (~2s, 1 API call total!)
+          const auditSlice = filteredCandidates.slice(0, 200);
+          const auditRes = await safeInteractionJson<{
+            rejectedIds: string[];
+          }>(ai, {
+            model: 'gemini-3.5-flash-lite',
+            fallbackModels: ['gemini-4-hydrogen'],
+            thinkingLevel: 'minimal',
+            systemInstruction: `You are a fast high-precision recruitment auditor. Identify ONLY candidate IDs that do NOT genuinely fit the search criteria and must be REMOVED:
+1. If requiredGender is "female": flag IDs of males OR CRM gender-entry errors where name is clearly male OR notes explicitly refer to a male ("he is from Goa", "his wife", "inquired for his son"). Do NOT reject clearly female candidates just for minor ESL "his/him" coordinator typos unless name/context is male.
+2. If requiredGender is "male": flag IDs of females or clearly female names/profiles mistakenly marked M/MALE.
+3. If specific role(s) were requested: flag IDs where the role word only appeared in an unrelated remark/rejection or belongs to a different trade (e.g. Barista when user asked Bartender).
+Return ONLY { "rejectedIds": [...] } containing bad matches to drop.`,
+            input: `${searchSummaryForJudge}\n\nCandidates to audit:\n${JSON.stringify(auditSlice.map(toCompactProfile))}`,
+            schema: {
+              type: 'object',
+              properties: {
+                rejectedIds: { type: 'array', items: { type: 'string' } }
+              },
+              required: ['rejectedIds']
+            }
+          });
+
+          aiAuditApplied = true;
+          for (const rid of auditRes?.rejectedIds || []) {
+            if (rid) aiRejectedIds.add(String(rid));
+          }
+        }
+      } catch (judgeErr) {
+        console.warn('[AI Matcher Chat] Stage-2 Gemini auditor fallback to strict deterministic results:', judgeErr);
+      }
+    }
+
+    const finalScored = aiAuditApplied
+      ? filteredCandidates.filter(item => !aiRejectedIds.has(item.lead.id))
+      : filteredCandidates;
+
+    // Sort with AI score factored in when Stage-2 full scoring ran
+    finalScored.sort((a, b) => {
+      if (countrySet.size > 0 && a.matchesCountry !== b.matchesCountry) {
+        return a.matchesCountry ? -1 : 1;
+      }
+      if (a.hasExactRoleHit !== b.hasExactRoleHit) {
+        return a.hasExactRoleHit ? -1 : 1;
+      }
+      const aiA = aiScoreMap.get(a.lead.id)?.score ?? -1;
+      const aiB = aiScoreMap.get(b.lead.id)?.score ?? -1;
+      if (aiA >= 0 && aiB >= 0 && aiB !== aiA) {
+        return aiB - aiA;
+      }
+      if (b.rawScore !== a.rawScore) {
+        return b.rawScore - a.rawScore;
+      }
+      return new Date(b.lead.createdAt || 0).getTime() - new Date(a.lead.createdAt || 0).getTime();
+    });
+
     const maxScoreVal = finalScored.length > 0 ? Math.max(...finalScored.map(s => s.rawScore), 1) : 100;
     const matchedProfiles = finalScored.slice(0, 500).map(item => {
       const c = item.lead;
-      // Calibrated 62-99% relevance score
-      const baseFloor = item.hasExactRoleHit ? 84 : 70;
-      const ratio = item.rawScore / maxScoreVal;
-      let matchScore = Math.round(baseFloor + ratio * (99 - baseFloor));
+      const aiJudge = aiScoreMap.get(c.id);
+
+      let matchScore: number;
+      if (aiJudge) {
+        matchScore = aiJudge.score;
+      } else {
+        const baseFloor = item.hasExactRoleHit ? 84 : 70;
+        const ratio = item.rawScore / maxScoreVal;
+        matchScore = Math.round(baseFloor + ratio * (99 - baseFloor));
+      }
       if (c.stage === 'lost') matchScore = Math.min(matchScore, 74);
       matchScore = Math.min(99, Math.max(60, matchScore));
 
-      // Simple broken-English 1-line reason from actual candidate data
-      const genderText =
-        /^f(emale)?$/i.test(String(c.gender || '').trim())
-          ? 'Female'
-          : /^m(ale)?$/i.test(String(c.gender || '').trim())
-          ? 'Male'
-          : '';
-      const headerBits = [
-        genderText,
-        c.age ? `Age ${c.age}` : '',
-        c.origin ? `from ${c.origin}` : ''
-      ].filter(Boolean);
+      let matchReason = aiJudge?.reason || '';
+      if (!matchReason) {
+        const genderText =
+          /^f(emale)?$/i.test(String(c.gender || '').trim())
+            ? 'Female'
+            : /^m(ale)?$/i.test(String(c.gender || '').trim())
+            ? 'Male'
+            : item.genderNote === 'inferred' && requiredGender !== 'any'
+            ? (requiredGender === 'female' ? 'Female (by role)' : 'Male (by role)')
+            : '';
+        const headerBits = [
+          genderText,
+          c.age ? `Age ${c.age}` : '',
+          c.origin ? `from ${c.origin}` : ''
+        ].filter(Boolean);
+        const cleanExpText = String(c.experience || '').replace(/\s+/g, ' ').trim();
+        const expSnippet = cleanExpText ? `Exp: ${cleanExpText.slice(0, 85)}${cleanExpText.length > 85 ? '...' : ''}` : '';
+        const roleBit = c.position ? `Work: ${c.position}` : (item.matchedTermLabel ? `Match: ${item.matchedTermLabel}` : '');
+        const countryBit = c.country && !/^(not defined|n\/a)$/i.test(c.country) ? `Country: ${c.country}` : '';
+        const stLabel = STAGE_DISPLAY[c.stage || 'new'] || c.stage || 'New';
 
-      const cleanExpText = String(c.experience || '').replace(/\s+/g, ' ').trim();
-      const expSnippet = cleanExpText ? `Exp: ${cleanExpText.slice(0, 85)}${cleanExpText.length > 85 ? '...' : ''}` : '';
-      const roleBit = c.position ? `Work: ${c.position}` : (item.matchedTermLabel ? `Match: ${item.matchedTermLabel}` : '');
-      const countryBit = c.country && !/^(not defined|n\/a)$/i.test(c.country) ? `Country: ${c.country}` : '';
-      const stLabel = STAGE_DISPLAY[c.stage || 'new'] || c.stage || 'New';
-
-      const reasonParts = [
-        headerBits.join(', '),
-        item.hasExactRoleHit && item.matchedTermLabel ? `Exact "${item.matchedTermLabel}" match` : roleBit,
-        expSnippet,
-        countryBit,
-        `Stage: ${stLabel}`
-      ].filter(Boolean);
+        matchReason = [
+          headerBits.join(', '),
+          item.hasExactRoleHit && item.matchedTermLabel ? `Exact "${item.matchedTermLabel}" match` : roleBit,
+          expSnippet,
+          countryBit,
+          `Stage: ${stLabel}`
+        ].filter(Boolean).join(' · ');
+      }
 
       return {
         ...c,
         matchScore,
-        matchReason: reasonParts.join(' · ')
+        matchReason
       };
     });
 
@@ -9419,22 +9853,35 @@ User message now: "${userMessage || (attachedImageDataUrl ? 'Find matching candi
       .filter(Boolean)
       .join(', ');
 
+    const cleanSummaryLabel = String(aiJobSummary || 'matching candidates')
+      .replace(/^looking for\s+/i, '')
+      .replace(/^searching for\s+/i, '')
+      .replace(/[.!?]+$/g, '')
+      .trim() || 'matching candidates';
+
     let aiReply = '';
     if (matchedProfiles.length === 0) {
-      aiReply = `Sorry ${scopeOwnerName}, I check ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${aiJobSummary}. No matching candidate found right now. Try simple role name or remove filter.`;
+      const skippedNotes = Object.entries(skippedConfusableCounts)
+        .filter(([, cnt]) => cnt > 0)
+        .map(([term, cnt]) => `${cnt} ${term}`)
+        .join(', ');
+      const skipHint = skippedNotes
+        ? ` (I excluded ${skippedNotes} because that is a different role — tell me if you want those included).`
+        : ' Try a simpler role name or check with Admin.';
+      aiReply = `No genuine matching candidate found in ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${cleanSummaryLabel}.${skipHint}`;
     } else if (hasRoleCriteria) {
       const breakdownParts = [
         exactCount > 0 ? `${exactCount} exact role match` : '',
-        relatedCount > 0 ? `${relatedCount} related Hospitality/skill match` : ''
+        relatedCount > 0 ? `${relatedCount} related match` : ''
       ].filter(Boolean);
       const breakdownText = breakdownParts.length > 1 ? ` (${breakdownParts.join(', ')})` : '';
-      aiReply = `Okay! I check ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${aiJobSummary}. Found ${matchedProfiles.length} full matching candidate${breakdownText} — ${activeStageCount} active leads. Best on top: ${topNames}. Full list is below!`;
+      aiReply = `I carefully checked ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${cleanSummaryLabel}. Found ${matchedProfiles.length} genuine match${matchedProfiles.length > 1 ? 'es' : ''}${breakdownText} — ${activeStageCount} active. Top: ${topNames}.`;
     } else {
-      aiReply = `Okay! I check ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${aiJobSummary}. Found ${matchedProfiles.length} full matching candidate (${activeStageCount} active). Top: ${topNames}. Full list is below!`;
+      aiReply = `I carefully checked ${isAdminUser ? `all ${scopedLeads.length}` : `your ${scopedLeads.length}`} leads for ${cleanSummaryLabel}. Found ${matchedProfiles.length} genuine match${matchedProfiles.length > 1 ? 'es' : ''} (${activeStageCount} active). Top: ${topNames}.`;
     }
 
     const elapsedMs = Date.now() - startTime;
-    console.log(`[AI Matcher Chat] ${elapsedMs}ms | user=${agentId} (${userRole}) | scopedLeads=${scopedLeads.length} | matches=${matchedProfiles.length} (exact=${exactCount}, related=${relatedCount})`);
+    console.log(`[AI Matcher Chat] ${elapsedMs}ms | user=${agentId} (${userRole}) | scopedLeads=${scopedLeads.length} | pre=${filteredCandidates.length} | rejectedByAI=${aiRejectedIds.size} | final=${matchedProfiles.length}`);
 
     res.json({
       reply: aiReply,

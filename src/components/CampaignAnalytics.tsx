@@ -236,12 +236,9 @@ export default function CampaignAnalytics({
 
   // Dynamic Coordinator Interval Stats
   const coordinatorIntervalStats = useMemo(() => {
-    const baseCoordinatorsList = coordinators && coordinators.length > 0
-      ? coordinators.filter(c => c.role === 'agent').map(c => c.displayName)
-      : [
-          'Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 
-          'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'
-        ];
+    const baseCoordinatorsList = (coordinators || [])
+      .filter(c => c.role === 'agent' && !c.isDeleted)
+      .map(c => c.displayName);
     const coordinatorsList = [...baseCoordinatorsList, 'Unassigned'];
 
     let intervalLeads = activeLeads;
@@ -844,12 +841,9 @@ export default function CampaignAnalytics({
 
   const dprCoordinatorBreakdown = useMemo(() => {
     const leadsList = leads || [];
-    const baseCoordinatorsList = coordinators && coordinators.length > 0
-      ? coordinators.filter(c => c.role === 'agent').map(c => c.displayName)
-      : [
-          'Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 
-          'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'
-        ];
+    const baseCoordinatorsList = (coordinators || [])
+      .filter(c => c.role === 'agent' && !c.isDeleted)
+      .map(c => c.displayName);
 
     return baseCoordinatorsList.map(name => {
       const assignedSet = new Set<string>();
@@ -970,12 +964,9 @@ export default function CampaignAnalytics({
     const monthlyLeads = activeLeads.filter(l => new Date(l.createdAt).getTime() >= oneMonthAgo);
 
     // List of sub agents
-    const baseCoordinatorsList = coordinators && coordinators.length > 0
-      ? coordinators.filter(c => c.role === 'agent').map(c => c.displayName)
-      : [
-          'Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 
-          'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'
-        ];
+    const baseCoordinatorsList = (coordinators || [])
+      .filter(c => c.role === 'agent' && !c.isDeleted)
+      .map(c => c.displayName);
     const coordinatorsList = [...baseCoordinatorsList, 'Unassigned'];
 
     // Compute stats for each coordinator
@@ -1061,12 +1052,9 @@ export default function CampaignAnalytics({
     })).sort((a, b) => b.count - a.count);
 
     // Leaderboard
-    const baseCoordinatorsList = coordinators && coordinators.length > 0
-      ? coordinators.filter(c => c.role === 'agent').map(c => c.displayName)
-      : [
-          'Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 
-          'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'
-        ];
+    const baseCoordinatorsList = (coordinators || [])
+      .filter(c => c.role === 'agent' && !c.isDeleted)
+      .map(c => c.displayName);
     const coordinatorsList = [...baseCoordinatorsList, 'Unassigned'];
 
     const agentLeaderboard = coordinatorsList.map(name => {

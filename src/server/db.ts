@@ -34,7 +34,9 @@ if (!fs.existsSync(DATA_DIR)) {
 const DATA_FILE = path.join(DATA_DIR, 'leads.json');
 const DATA_FILE_SYNCED = path.join(DATA_DIR, 'leads_last_synced.json');
 const COORDINATORS_FILE = path.join(DATA_DIR, 'coordinators.json');
+const DELETED_COORDS_FILE = path.join(DATA_DIR, 'deleted_coordinators.json');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
+const DELETED_JOBS_FILE = path.join(DATA_DIR, 'deleted_jobs.json');
 const UPDATES_FILE = path.join(DATA_DIR, 'updates.json');
 const METADATA_FILE = path.join(DATA_DIR, 'metadata.json');
 const WALLETS_FILE = path.join(DATA_DIR, 'wallets.json');
@@ -44,6 +46,7 @@ const REVENUE_TARGET_FILE = path.join(DATA_DIR, 'revenue_incentive_settings.json
 const TEMPLATES_FILE = path.join(DATA_DIR, 'whatsapp_templates.json');
 const AUTOREPLY_FILE = path.join(DATA_DIR, 'whatsapp_autoreply.json');
 const MEDIA_FILE = path.join(DATA_DIR, 'media_library.json');
+const DELETED_MEDIA_FILE = path.join(DATA_DIR, 'deleted_media.json');
 const NOTIFICATIONS_FILE = path.join(DATA_DIR, 'notifications.json');
 const LEAD_AUDIT_FILE = path.join(DATA_DIR, 'lead_audit_logs.jsonl');
 const PENDING_AUDIT_FILE = path.join(DATA_DIR, 'pending_audit_logs.jsonl');
@@ -1446,12 +1449,77 @@ export async function getLeadAuditLogs(leadId: string): Promise<LeadAuditEntry[]
 }
 
 let coordinatorsInitialized = false;
+let coordinatorsWriteSeq = 0;
 
-// Helper to ensure coordinators database exists with default seed accounts
+interface CoordinatorTombstones {
+  seeded?: boolean;
+  deletedIds: string[];
+  updatedAt?: string;
+}
+
+function readLocalCoordinatorTombstones(): CoordinatorTombstones {
+  const raw = safeReadJsonSync<CoordinatorTombstones>(DELETED_COORDS_FILE, { deletedIds: [] });
+  return {
+    seeded: Boolean(raw?.seeded),
+    deletedIds: Array.isArray(raw?.deletedIds) ? raw.deletedIds.map(String) : [],
+    updatedAt: raw?.updatedAt
+  };
+}
+
+function writeLocalCoordinatorTombstones(tombstones: CoordinatorTombstones): void {
+  safeWriteJsonSync(DELETED_COORDS_FILE, {
+    seeded: Boolean(tombstones.seeded),
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    updatedAt: tombstones.updatedAt || new Date().toISOString()
+  });
+}
+
+async function getCoordinatorTombstones(): Promise<CoordinatorTombstones> {
+  const local = readLocalCoordinatorTombstones();
+  if (checkCloudStatus()) {
+    try {
+      const snap = await runWithTimeout(getDoc(doc(db, 'metadata', 'coordinators_status')), 8000);
+      if (snap.exists()) {
+        const data = snap.data() as any;
+        const merged: CoordinatorTombstones = {
+          seeded: Boolean(data?.seeded) || local.seeded,
+          deletedIds: Array.from(new Set([
+            ...(Array.isArray(data?.deletedIds) ? data.deletedIds.map(String) : []),
+            ...local.deletedIds
+          ])),
+          updatedAt: data?.updatedAt || local.updatedAt
+        };
+        writeLocalCoordinatorTombstones(merged);
+        return merged;
+      }
+    } catch {}
+  }
+  return local;
+}
+
+async function saveCoordinatorTombstones(tombstones: CoordinatorTombstones): Promise<void> {
+  const clean: CoordinatorTombstones = {
+    seeded: Boolean(tombstones.seeded),
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    updatedAt: new Date().toISOString()
+  };
+  writeLocalCoordinatorTombstones(clean);
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'metadata', 'coordinators_status'), cleanForFirestore(clean), { merge: true }),
+      OperationType.WRITE,
+      'metadata/coordinators_status',
+      'saveCoordinatorTombstones'
+    );
+  }
+}
+
+// Helper to ensure coordinators database exists with default active accounts (never seeds retired coordinators)
 export async function initializeCoordinatorsDatabase() {
   if (coordinatorsInitialized) return;
   coordinatorsInitialized = true;
 
+  const SEED_TIMESTAMP = '2026-01-01T00:00:00.000Z';
   const defaultCoordinators: Coordinator[] = [
     {
       id: 'coord_admin',
@@ -1459,84 +1527,124 @@ export async function initializeCoordinatorsDatabase() {
       displayName: 'Master Admin',
       password: 'admin123',
       role: 'admin',
-      createdAt: new Date().toISOString()
+      createdAt: SEED_TIMESTAMP
     },
-    ...['Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'].map((name) => ({
+    ...['Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya'].map((name) => ({
       id: `coord_${name.toLowerCase()}`,
       username: name.toLowerCase(),
       displayName: name,
       password: `${name.toLowerCase()}123`,
       role: 'agent' as const,
-      createdAt: new Date().toISOString()
+      createdAt: SEED_TIMESTAMP
     }))
   ];
 
-  // ALWAYS write to local file first so we have a local copy and stay fully functional!
-  if (!fs.existsSync(COORDINATORS_FILE)) {
-    safeWriteJsonSync(COORDINATORS_FILE, defaultCoordinators);
-  }
+  const hadLocalCoordsFile = fs.existsSync(COORDINATORS_FILE);
 
   if (checkCloudStatus()) {
     try {
-      const q = query(collection(db, 'coordinators'), limit(1));
-      const snapshot = await runWithTimeout(getDocs(q), 15000);
-      if (snapshot.empty) {
-        console.log('[Firestore Client] Seeding default coordinators to cloud...');
-        const batch = writeBatch(db);
-        defaultCoordinators.forEach(c => {
-          const docRef = doc(db, 'coordinators', c.id);
-          batch.set(docRef, cleanForFirestore(c));
-        });
-        await runWithTimeout(batch.commit(), 15000);
-        console.log('[Firestore Client] Seeded coordinators successfully.');
+      const [statusSnap, existingSnap] = await Promise.all([
+        runWithTimeout(getDoc(doc(db, 'metadata', 'coordinators_status')), 15000),
+        runWithTimeout(getDocs(query(collection(db, 'coordinators'), limit(1))), 15000)
+      ]);
+      if (statusSnap.exists() || !existingSnap.empty) {
+        if (!statusSnap.exists()) {
+          await runWithTimeout(
+            setDoc(doc(db, 'metadata', 'coordinators_status'), {
+              seeded: true,
+              deletedIds: [],
+              updatedAt: new Date().toISOString()
+            }, { merge: true }),
+            10000
+          ).catch(() => {});
+        }
+        return;
       }
+
+      // Neither cloud docs nor local file exist: first-time seed only
+      if (!hadLocalCoordsFile) {
+        safeWriteJsonSync(COORDINATORS_FILE, defaultCoordinators);
+      }
+      console.log('[Firestore Client] Seeding default coordinators to cloud...');
+      const batch = writeBatch(db);
+      defaultCoordinators.forEach(c => {
+        const docRef = doc(db, 'coordinators', c.id);
+        batch.set(docRef, cleanForFirestore(c));
+      });
+      batch.set(doc(db, 'metadata', 'coordinators_status'), {
+        seeded: true,
+        deletedIds: [],
+        updatedAt: new Date().toISOString()
+      });
+      await runWithTimeout(batch.commit(), 15000);
+      console.log('[Firestore Client] Seeded coordinators successfully.');
+      return;
     } catch (err: any) {
       console.warn('[Firestore Client] Notice: Cloud check/seed for coordinators deferred to local file:', err?.message || err);
     }
+  }
+
+  if (!hadLocalCoordsFile) {
+    safeWriteJsonSync(COORDINATORS_FILE, defaultCoordinators);
   }
 }
 
 let isRefreshingCoordinatorsInBackground = false;
 
-// Get all coordinators (returns cached copy immediately; refreshes stale cache in background)
-export async function getCoordinators(): Promise<Coordinator[]> {
+// Get all active coordinators (respects soft-delete flags and persistent tombstones)
+export async function getCoordinators(forceCloudRefresh = false): Promise<Coordinator[]> {
   await initializeCoordinatorsDatabase();
 
-  if (dbCache.coordinators && dbCache.coordinators.data.length > 0) {
-    const age = Date.now() - dbCache.coordinators.timestamp;
-    if (age >= 120000 && checkCloudStatus() && !isRefreshingCoordinatorsInBackground) {
-      isRefreshingCoordinatorsInBackground = true;
-      runWithTimeout(getDocs(collection(db, 'coordinators')), 10000)
-        .then(snapshot => {
-          const coords: Coordinator[] = [];
-          snapshot.forEach(docSnap => {
-            const c = docSnap.data() as Coordinator;
-            if (c && !c.isDeleted) coords.push(c);
-          });
-          if (coords.length > 0) {
-            dbCache.coordinators = { data: coords, timestamp: Date.now() };
-            fs.writeFile(COORDINATORS_FILE, JSON.stringify(coords, null, 2), 'utf-8', () => {});
-          }
-        })
-        .catch(() => {})
-        .finally(() => { isRefreshingCoordinatorsInBackground = false; });
-    }
-    return dbCache.coordinators.data.filter(c => !c.isDeleted);
+  const localTombstones = readLocalCoordinatorTombstones();
+  const localDeletedSet = new Set(localTombstones.deletedIds);
+
+  if (!forceCloudRefresh && dbCache.coordinators && (Date.now() - dbCache.coordinators.timestamp < CACHE_TTL_MS)) {
+    return dbCache.coordinators.data.filter(c => c && !c.isDeleted && !localDeletedSet.has(c.id));
+  }
+
+  if (!forceCloudRefresh && dbCache.coordinators && dbCache.coordinators.data.length > 0 && checkCloudStatus() && !isRefreshingCoordinatorsInBackground) {
+    const startSeq = coordinatorsWriteSeq;
+    isRefreshingCoordinatorsInBackground = true;
+    Promise.all([
+      runWithTimeout(getDocs(collection(db, 'coordinators')), 10000),
+      getCoordinatorTombstones()
+    ])
+      .then(([snapshot, tombstones]) => {
+        if (coordinatorsWriteSeq !== startSeq) return; // Discard stale read if a write occurred mid-flight
+        const deletedSet = new Set(tombstones.deletedIds);
+        const coords: Coordinator[] = [];
+        snapshot.forEach(docSnap => {
+          const c = { ...(docSnap.data() as Coordinator), id: docSnap.id };
+          if (c && !c.isDeleted && !deletedSet.has(c.id)) coords.push(c);
+        });
+        dbCache.coordinators = { data: coords, timestamp: Date.now() };
+        safeWriteJsonSync(COORDINATORS_FILE, coords);
+      })
+      .catch(() => {})
+      .finally(() => { isRefreshingCoordinatorsInBackground = false; });
+    return dbCache.coordinators.data.filter(c => c && !c.isDeleted && !localDeletedSet.has(c.id));
   }
 
   if (checkCloudStatus()) {
     try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'coordinators')), 10000);
+      const startSeq = coordinatorsWriteSeq;
+      const [snapshot, tombstones] = await Promise.all([
+        runWithTimeout(getDocs(collection(db, 'coordinators')), 10000),
+        getCoordinatorTombstones()
+      ]);
+      const deletedSet = new Set(tombstones.deletedIds);
       const coords: Coordinator[] = [];
       snapshot.forEach(docSnap => {
-        const c = docSnap.data() as Coordinator;
-        if (c && !c.isDeleted) {
+        const c = { ...(docSnap.data() as Coordinator), id: docSnap.id };
+        if (c && !c.isDeleted && !deletedSet.has(c.id)) {
           coords.push(c);
         }
       });
 
-      dbCache.coordinators = { data: coords, timestamp: Date.now() };
-      safeWriteJsonSync(COORDINATORS_FILE, coords);
+      if (coordinatorsWriteSeq === startSeq) {
+        dbCache.coordinators = { data: coords, timestamp: Date.now() };
+        safeWriteJsonSync(COORDINATORS_FILE, coords);
+      }
 
       return coords;
     } catch (err: any) {
@@ -1544,25 +1652,115 @@ export async function getCoordinators(): Promise<Coordinator[]> {
       handleCloudError(err);
     }
   }
-  const coords = safeReadJsonSync<Coordinator[]>(COORDINATORS_FILE, []).filter(c => !c.isDeleted);
+  const coords = safeReadJsonSync<Coordinator[]>(COORDINATORS_FILE, []).filter(
+    c => c && !c.isDeleted && !localDeletedSet.has(c.id)
+  );
   dbCache.coordinators = { data: coords, timestamp: Date.now() };
   return coords;
 }
 
-// Save all coordinators (strict retryable cloud confirmation, with soft-delete marker for removed entries)
+// Atomic single-coordinator create/update (never overwrites or resurrects deleted coordinators)
+export async function upsertSingleCoordinator(coord: Coordinator, options?: { isNew?: boolean }): Promise<Coordinator> {
+  await initializeCoordinatorsDatabase();
+  coordinatorsWriteSeq++;
+
+  const tombstones = await getCoordinatorTombstones();
+  if (options?.isNew && tombstones.deletedIds.includes(coord.id)) {
+    tombstones.deletedIds = tombstones.deletedIds.filter(dId => dId !== coord.id);
+    tombstones.seeded = true;
+    await saveCoordinatorTombstones(tombstones);
+  }
+
+  const cleanCoord: Coordinator = {
+    ...coord,
+    isDeleted: false,
+    deletedAt: null
+  };
+
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'coordinators', cleanCoord.id), cleanForFirestore(cleanCoord)),
+      OperationType.WRITE,
+      `coordinators/${cleanCoord.id}`,
+      `upsertSingleCoordinator(${cleanCoord.id})`
+    );
+  }
+
+  const currentList = (dbCache.coordinators?.data || safeReadJsonSync<Coordinator[]>(COORDINATORS_FILE, []))
+    .filter(c => c && !c.isDeleted);
+  const idx = currentList.findIndex(c => c.id === cleanCoord.id);
+  const nextList = [...currentList];
+  if (idx >= 0) {
+    nextList[idx] = cleanCoord;
+  } else {
+    nextList.push(cleanCoord);
+  }
+  dbCache.coordinators = { data: nextList, timestamp: Date.now() };
+  safeWriteJsonSync(COORDINATORS_FILE, nextList);
+
+  return cleanCoord;
+}
+
+// Atomic soft-delete with persistent tombstone so deleted coordinators never reappear
+export async function softDeleteCoordinator(id: string): Promise<Coordinator | null> {
+  await initializeCoordinatorsDatabase();
+  coordinatorsWriteSeq++;
+
+  const currentList = await getCoordinators(true);
+  const target = currentList.find(c => c.id === id);
+  if (!target) return null;
+
+  const nowIso = new Date().toISOString();
+  const deletedDoc: Coordinator = {
+    ...target,
+    isDeleted: true,
+    deletedAt: nowIso
+  };
+
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'coordinators', id), cleanForFirestore(deletedDoc)),
+      OperationType.WRITE,
+      `coordinators/${id}`,
+      `softDeleteCoordinator(${id})`
+    );
+  }
+
+  const tombstones = await getCoordinatorTombstones();
+  tombstones.seeded = true;
+  if (!tombstones.deletedIds.includes(id)) {
+    tombstones.deletedIds.push(id);
+  }
+  await saveCoordinatorTombstones(tombstones);
+
+  const filtered = currentList.filter(c => c.id !== id);
+  dbCache.coordinators = { data: filtered, timestamp: Date.now() };
+  safeWriteJsonSync(COORDINATORS_FILE, filtered);
+
+  return target;
+}
+
+// Save all coordinators (strict retryable cloud confirmation, with soft-delete marker & persistent tombstones)
 export async function saveCoordinators(coordinators: Coordinator[]): Promise<void> {
   await initializeCoordinatorsDatabase();
+  coordinatorsWriteSeq++;
 
   const previousCoords = dbCache.coordinators?.data || safeReadJsonSync<Coordinator[]>(COORDINATORS_FILE, []);
-  const activeCoords = coordinators.map(c => ({ ...c, isDeleted: false }));
+  const activeCoords = coordinators.filter(c => c && !c.isDeleted).map(c => ({ ...c, isDeleted: false, deletedAt: null }));
   const activeIds = new Set(activeCoords.map(c => c.id));
   const removedCoords = previousCoords.filter(c => c && c.id && !activeIds.has(c.id));
+
+  const tombstones = await getCoordinatorTombstones();
+  const nextDeletedIds = new Set(tombstones.deletedIds);
+  activeIds.forEach(id => nextDeletedIds.delete(id));
+  removedCoords.forEach(c => nextDeletedIds.add(c.id));
 
   // Write to local JSON file first for immediate crash safety
   dbCache.coordinators = { data: activeCoords, timestamp: Date.now() };
   safeWriteJsonSync(COORDINATORS_FILE, activeCoords);
 
   if (db) {
+    const nowIso = new Date().toISOString();
     await commitCloudWriteWithRetry(
       async () => {
         const batch = writeBatch(db);
@@ -1572,7 +1770,7 @@ export async function saveCoordinators(coordinators: Coordinator[]): Promise<voi
         });
         removedCoords.forEach(c => {
           const docRef = doc(db, 'coordinators', c.id);
-          batch.set(docRef, cleanForFirestore({ ...c, isDeleted: true }));
+          batch.set(docRef, cleanForFirestore({ ...c, isDeleted: true, deletedAt: nowIso }));
         });
         await batch.commit();
       },
@@ -1581,6 +1779,11 @@ export async function saveCoordinators(coordinators: Coordinator[]): Promise<voi
       'saveCoordinators'
     );
   }
+
+  await saveCoordinatorTombstones({
+    seeded: true,
+    deletedIds: Array.from(nextDeletedIds)
+  });
 }
 
 let isDatabaseInitialized = false;
@@ -3610,8 +3813,96 @@ export async function getStats(): Promise<StatSummary> {
 }
 
 let jobsInitialized = false;
+const LEGACY_SEED_EPOCH = '2026-01-01T00:00:00.000Z';
+const LEGACY_SEED_JOB_IDS = new Set([
+  'job_malta_online_game_presenter',
+  'job_malta_hospitality',
+  'job_nesto_hypermarket',
+  'job_guest_relations_dubai',
+  'job_kuwait_restaurant_crew',
+  'job_kuwait_drivers',
+  'job_qatar_hotel_facility',
+  'job_singapore_warehouse',
+  'job_albania_factory',
+  'job_japan_ssw_caregiver',
+  'job_israel_caregiver',
+  'job_germany_healthcare',
+  'job_dubai_security',
+  'job_1794985990412_q7c14'
+]);
 
-// Ensure jobs database exists with default seed jobs
+interface JobTombstones {
+  seeded?: boolean;
+  deletedIds: string[];
+  permanentlyDeletedIds: string[];
+  updatedAt?: string;
+}
+
+function readLocalJobTombstones(): JobTombstones {
+  const raw = safeReadJsonSync<JobTombstones>(DELETED_JOBS_FILE, { deletedIds: [], permanentlyDeletedIds: [] });
+  return {
+    seeded: Boolean(raw?.seeded),
+    deletedIds: Array.isArray(raw?.deletedIds) ? raw.deletedIds.map(String) : [],
+    permanentlyDeletedIds: Array.isArray(raw?.permanentlyDeletedIds) ? raw.permanentlyDeletedIds.map(String) : [],
+    updatedAt: raw?.updatedAt
+  };
+}
+
+function writeLocalJobTombstones(tombstones: JobTombstones): void {
+  safeWriteJsonSync(DELETED_JOBS_FILE, {
+    seeded: Boolean(tombstones.seeded),
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    permanentlyDeletedIds: Array.from(new Set((tombstones.permanentlyDeletedIds || []).map(String))),
+    updatedAt: tombstones.updatedAt || new Date().toISOString()
+  });
+}
+
+async function getJobTombstones(): Promise<JobTombstones> {
+  const local = readLocalJobTombstones();
+  if (checkCloudStatus()) {
+    try {
+      const snap = await runWithTimeout(getDoc(doc(db, 'metadata', 'jobs_status')), 10000);
+      if (snap.exists()) {
+        const data = snap.data() as any;
+        const merged: JobTombstones = {
+          seeded: Boolean(data?.seeded) || local.seeded,
+          deletedIds: Array.from(new Set([
+            ...(Array.isArray(data?.deletedIds) ? data.deletedIds.map(String) : []),
+            ...local.deletedIds
+          ])),
+          permanentlyDeletedIds: Array.from(new Set([
+            ...(Array.isArray(data?.permanentlyDeletedIds) ? data.permanentlyDeletedIds.map(String) : []),
+            ...local.permanentlyDeletedIds
+          ])),
+          updatedAt: data?.updatedAt || local.updatedAt
+        };
+        writeLocalJobTombstones(merged);
+        return merged;
+      }
+    } catch {}
+  }
+  return local;
+}
+
+async function saveJobTombstones(tombstones: JobTombstones): Promise<void> {
+  const clean: JobTombstones = {
+    seeded: Boolean(tombstones.seeded),
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    permanentlyDeletedIds: Array.from(new Set((tombstones.permanentlyDeletedIds || []).map(String))),
+    updatedAt: new Date().toISOString()
+  };
+  writeLocalJobTombstones(clean);
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'metadata', 'jobs_status'), cleanForFirestore(clean), { merge: true }),
+      OperationType.WRITE,
+      'metadata/jobs_status',
+      'saveJobTombstones'
+    );
+  }
+}
+
+// Ensure jobs database exists with default seed jobs ONLY when cloud has never been seeded
 export async function initializeJobsDatabase() {
   if (jobsInitialized) return;
   jobsInitialized = true;
@@ -3635,7 +3926,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Only Female Candidates can Apply',
       otherTerms: 'Medical insurance and flight Tickets is borne by the candidates',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_malta_hospitality',
@@ -3657,7 +3949,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'MEDICAL INSURANCE AND FLIGHT TICKETS IS NOT INCLUDED IN THE SERVICE CHARGE',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_nesto_hypermarket',
@@ -3680,7 +3973,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'Freshers can Apply. Includes International Flight Tickets.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_guest_relations_dubai',
@@ -3702,7 +3996,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Only Female Candidates can Apply',
       otherTerms: 'Company Name (Highend Fine Dine). Includes International Flight Tickets.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_kuwait_restaurant_crew',
@@ -3724,7 +4019,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: '2 Years renewable contract, flight tickets included.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_kuwait_drivers',
@@ -3745,7 +4041,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Only Male Candidates can Apply',
       otherTerms: 'Overtime available extra as per company policy.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_qatar_hotel_facility',
@@ -3765,7 +4062,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'Joining ticket provided by company.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_singapore_warehouse',
@@ -3786,7 +4084,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'S-Pass / Work Permit processing as per MOM Singapore.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_albania_factory',
@@ -3807,7 +4106,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'Pathway to TRP card in Albania (Europe).',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_japan_ssw_caregiver',
@@ -3828,7 +4128,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: '5 Years Japanese Residency & Work Visa.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_israel_caregiver',
@@ -3849,7 +4150,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'High salary earning destination with long-term visa options.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_germany_healthcare',
@@ -3869,7 +4171,8 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'EU Blue Card / Fast-track Work Permit in Germany.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     },
     {
       id: 'job_dubai_security',
@@ -3890,37 +4193,54 @@ export async function initializeJobsDatabase() {
       applicability: 'Both Male & Female Candidates can Apply',
       otherTerms: 'SIRA license training provided by company upon arrival.',
       isActive: true,
-      createdAt: new Date().toISOString()
+      createdAt: LEGACY_SEED_EPOCH,
+      updatedAt: LEGACY_SEED_EPOCH
     }
   ];
 
-  // ALWAYS write to local file first so we have a local copy and stay fully functional!
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   const hadLocalJobsFile = fs.existsSync(JOBS_FILE);
-  if (!hadLocalJobsFile) {
-    fs.writeFileSync(JOBS_FILE, JSON.stringify(defaultJobs, null, 2), 'utf-8');
-  }
 
-  if (!hadLocalJobsFile && checkCloudStatus()) {
+  if (checkCloudStatus()) {
     try {
       const statusRef = doc(db, 'metadata', 'jobs_status');
-      const statusSnap = await runWithTimeout(getDoc(statusRef), 20000);
-      if (!statusSnap.exists()) {
-        console.log('[Firestore Client] Seeding default jobs to cloud...');
-        const batch = writeBatch(db);
-        defaultJobs.forEach(j => {
-          const docRef = doc(db, 'jobs', j.id);
-          batch.set(docRef, cleanForFirestore(j));
-        });
-        batch.set(statusRef, { seeded: true, updatedAt: new Date().toISOString() });
-        await runWithTimeout(batch.commit(), 20000);
-        console.log('[Firestore Client] Seeded jobs successfully.');
+      const [statusSnap, existingJobsSnap] = await Promise.all([
+        runWithTimeout(getDoc(statusRef), 20000),
+        runWithTimeout(getDocs(query(collection(db, 'jobs'), limit(1))), 20000)
+      ]);
+      // Cloud already seeded or already has jobs: NEVER overwrite local file with default seed jobs!
+      if (statusSnap.exists() || !existingJobsSnap.empty) {
+        if (!statusSnap.exists()) {
+          await runWithTimeout(
+            setDoc(statusRef, { seeded: true, deletedIds: [], permanentlyDeletedIds: [], updatedAt: new Date().toISOString() }, { merge: true }),
+            10000
+          ).catch(() => {});
+        }
+        return;
       }
+
+      if (!hadLocalJobsFile) {
+        safeWriteJsonSync(JOBS_FILE, defaultJobs);
+      }
+      console.log('[Firestore Client] Seeding default jobs to cloud...');
+      const batch = writeBatch(db);
+      defaultJobs.forEach(j => {
+        const docRef = doc(db, 'jobs', j.id);
+        batch.set(docRef, cleanForFirestore(j));
+      });
+      batch.set(statusRef, { seeded: true, deletedIds: [], permanentlyDeletedIds: [], updatedAt: new Date().toISOString() });
+      await runWithTimeout(batch.commit(), 20000);
+      console.log('[Firestore Client] Seeded jobs successfully.');
+      return;
     } catch (err: any) {
       console.warn('[Firestore Client] Notice: Cloud check/seed for jobs deferred to local file:', err?.message || err);
     }
+  }
+
+  if (!hadLocalJobsFile) {
+    safeWriteJsonSync(JOBS_FILE, defaultJobs);
   }
 }
 
@@ -3928,6 +4248,7 @@ const JOBS_BACKUP_DIR = path.join(DATA_DIR, 'backups', 'jobs');
 
 function normalizeJobRecord(raw: any): Job {
   const imageUrl = raw?.imageUrl || '';
+  const createdAt = raw?.createdAt || LEGACY_SEED_EPOCH;
   return {
     id: raw?.id || `job_${Math.random().toString(36).substring(2, 7)}`,
     imageUrl,
@@ -3951,8 +4272,9 @@ function normalizeJobRecord(raw: any): Job {
     isActive: raw?.isActive !== undefined ? Boolean(raw.isActive) : true,
     isDeleted: Boolean(raw?.isDeleted) || raw?.id === 'job_1794985990412_q7c14',
     deletedAt: raw?.deletedAt || null,
-    createdAt: raw?.createdAt || new Date().toISOString(),
-    updatedAt: raw?.updatedAt || raw?.createdAt || new Date().toISOString()
+    restoredAt: raw?.restoredAt || null,
+    createdAt,
+    updatedAt: raw?.updatedAt || createdAt
   };
 }
 
@@ -4008,14 +4330,17 @@ async function saveJobsBackupSnapshot(jobs: Job[], reason: string): Promise<void
 
 let jobsFetchInFlight: Promise<Job[]> | null = null;
 
-// Get all jobs (merges Firestore + local backup safely; excludes soft-deleted unless includeDeleted=true)
+// Get all jobs (merges Firestore + local backup safely; respects soft-delete & tombstone protection)
 export async function getJobs(includeDeleted = false): Promise<Job[]> {
   await initializeJobsDatabase();
 
+  const localTombstones = readLocalJobTombstones();
+  const localPermDeletedSet = new Set(localTombstones.permanentlyDeletedIds);
+
   const filterVisible = (list: Job[]) =>
     includeDeleted
-      ? list.filter(j => j.id !== 'job_1794985990412_q7c14')
-      : list.filter(j => !j.isDeleted && j.id !== 'job_1794985990412_q7c14');
+      ? list.filter(j => j.id !== 'job_1794985990412_q7c14' && !localPermDeletedSet.has(j.id))
+      : list.filter(j => !j.isDeleted && j.id !== 'job_1794985990412_q7c14' && !localPermDeletedSet.has(j.id));
 
   // Check in-memory cache first
   if (dbCache.jobs && dbCache.jobs.timestamp > 0 && (Date.now() - dbCache.jobs.timestamp < CACHE_TTL_MS)) {
@@ -4033,28 +4358,64 @@ export async function getJobs(includeDeleted = false): Promise<Job[]> {
 
     if (checkCloudStatus()) {
       try {
-        const snapshot = await runWithTimeout(getDocs(collection(db, 'jobs')), 25000);
+        const [snapshot, tombstones] = await Promise.all([
+          runWithTimeout(getDocs(collection(db, 'jobs')), 25000),
+          getJobTombstones()
+        ]);
+        const deletedSet = new Set(tombstones.deletedIds);
+        const permDeletedSet = new Set(tombstones.permanentlyDeletedIds);
+
         const cloudMap = new Map<string, Job>();
+        const healDeletedInCloud: Job[] = [];
+
         snapshot.forEach(docSnap => {
           const data = docSnap.data();
           if (data) {
-            cloudMap.set(docSnap.id, normalizeJobRecord({ ...data, id: docSnap.id }));
+            const job = normalizeJobRecord({ ...data, id: docSnap.id });
+            if (permDeletedSet.has(job.id) || job.id === 'job_1794985990412_q7c14') {
+              return;
+            }
+            if (deletedSet.has(job.id) && !job.isDeleted) {
+              const restoredTime = job.restoredAt ? new Date(job.restoredAt).getTime() : 0;
+              const tombstoneTime = tombstones.updatedAt ? new Date(tombstones.updatedAt).getTime() : 0;
+              if (!(restoredTime > tombstoneTime)) {
+                job.isDeleted = true;
+                job.deletedAt = job.deletedAt || new Date().toISOString();
+                job.updatedAt = new Date().toISOString();
+                healDeletedInCloud.push(job);
+              }
+            }
+            cloudMap.set(docSnap.id, job);
           }
         });
 
-        // Merge any missing or newer local records back into cloud so no edit/upload is ever lost
-        const unsyncedToPush: Job[] = [];
+        // Merge local records ONLY when safe (never let stale seed or un-restored local entries resurrect deleted jobs)
+        const unsyncedToPush: Job[] = [...healDeletedInCloud];
         for (const localJob of localNormalized) {
+          if (permDeletedSet.has(localJob.id) || localJob.id === 'job_1794985990412_q7c14') {
+            continue;
+          }
           const cloudJob = cloudMap.get(localJob.id);
           if (!cloudJob) {
-            if (localJob.id !== 'job_1794985990412_q7c14') {
+            if (!deletedSet.has(localJob.id) && !LEGACY_SEED_JOB_IDS.has(localJob.id)) {
               cloudMap.set(localJob.id, localJob);
               unsyncedToPush.push(localJob);
             }
           } else {
             const localTime = new Date(localJob.updatedAt || localJob.createdAt || 0).getTime();
             const cloudTime = new Date(cloudJob.updatedAt || cloudJob.createdAt || 0).getTime();
-            if (localTime > cloudTime) {
+            if (cloudJob.isDeleted && !localJob.isDeleted) {
+              // Cloud deletion ALWAYS wins unless localJob has an explicit restoredAt newer than cloud's deletedAt
+              const localRestoredTime = localJob.restoredAt ? new Date(localJob.restoredAt).getTime() : 0;
+              const cloudDeletedTime = new Date(cloudJob.deletedAt || cloudJob.updatedAt || 0).getTime();
+              if (localRestoredTime > cloudDeletedTime) {
+                cloudMap.set(localJob.id, localJob);
+                unsyncedToPush.push(localJob);
+              }
+            } else if (!cloudJob.isDeleted && localJob.isDeleted && localTime >= cloudTime) {
+              cloudMap.set(localJob.id, localJob);
+              unsyncedToPush.push(localJob);
+            } else if (localTime > cloudTime && !deletedSet.has(localJob.id)) {
               cloudMap.set(localJob.id, localJob);
               unsyncedToPush.push(localJob);
             }
@@ -4062,7 +4423,7 @@ export async function getJobs(includeDeleted = false): Promise<Job[]> {
         }
 
         if (unsyncedToPush.length > 0) {
-          console.log(`[JobsSync] Healing ${unsyncedToPush.length} local job(s) back to Firestore...`);
+          console.log(`[JobsSync] Syncing ${unsyncedToPush.length} job update(s) to Firestore...`);
           const healBatch = writeBatch(db);
           unsyncedToPush.forEach(j => healBatch.set(doc(db, 'jobs', j.id), cleanForFirestore(j)));
           runWithTimeout(healBatch.commit(), 15000).catch(e =>
@@ -4084,12 +4445,14 @@ export async function getJobs(includeDeleted = false): Promise<Job[]> {
       }
     }
 
-    const sortedSanitized = localNormalized.sort(
-      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-    );
+    const deletedSet = new Set(localTombstones.deletedIds);
+    const sanitized = localNormalized
+      .filter(j => !localPermDeletedSet.has(j.id) && j.id !== 'job_1794985990412_q7c14')
+      .map(j => (deletedSet.has(j.id) && !j.restoredAt ? { ...j, isDeleted: true } : j))
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
-    dbCache.jobs = { data: sortedSanitized, timestamp: Date.now() };
-    return sortedSanitized;
+    dbCache.jobs = { data: sanitized, timestamp: Date.now() };
+    return sanitized;
   })();
 
   try {
@@ -4137,22 +4500,65 @@ export async function upsertSingleJob(job: Job, reason = 'upsert'): Promise<Job>
   return normalized;
 }
 
-// Safe soft-delete (preserves record + WebP image in Archive so nothing can be accidentally erased)
+// Safe soft-delete (preserves record + WebP image in Archive with persistent tombstone so it never resurrects)
 export async function softDeleteJob(id: string): Promise<boolean> {
   await initializeJobsDatabase();
   const existingAll = await getJobs(true);
   const target = existingAll.find(j => j.id === id);
   if (!target) return false;
 
+  const nowIso = new Date().toISOString();
   const updated: Job = {
     ...target,
     isDeleted: true,
-    deletedAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
+    deletedAt: nowIso,
+    restoredAt: null,
+    updatedAt: nowIso
   };
 
   await upsertSingleJob(updated, 'soft_delete');
+
+  const tombstones = await getJobTombstones();
+  tombstones.seeded = true;
+  if (!tombstones.deletedIds.includes(id)) {
+    tombstones.deletedIds.push(id);
+  }
+  await saveJobTombstones(tombstones);
+
   return true;
+}
+
+// Permanent hard delete from Archive (permanently tombstones ID so it never returns anywhere)
+export async function permanentDeleteJob(id: string): Promise<{ deleted: boolean; imageUrl?: string }> {
+  await initializeJobsDatabase();
+  const existingAll = await getJobs(true);
+  const target = existingAll.find(j => j.id === id);
+
+  const nowIso = new Date().toISOString();
+  const tombstones = await getJobTombstones();
+  tombstones.seeded = true;
+  if (!tombstones.deletedIds.includes(id)) {
+    tombstones.deletedIds.push(id);
+  }
+  if (!tombstones.permanentlyDeletedIds.includes(id)) {
+    tombstones.permanentlyDeletedIds.push(id);
+  }
+  await saveJobTombstones(tombstones);
+
+  if (target && db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'jobs', id), cleanForFirestore({ ...target, isDeleted: true, deletedAt: nowIso, restoredAt: null, updatedAt: nowIso })),
+      OperationType.WRITE,
+      `jobs/${id}`,
+      `permanentDeleteJob(${id})`
+    );
+  }
+
+  const remaining = existingAll.filter(j => j.id !== id);
+  dbCache.jobs = { data: remaining, timestamp: Date.now() };
+  safeWriteJsonSync(JOBS_FILE, remaining);
+
+  return { deleted: Boolean(target), imageUrl: target?.imageUrl };
 }
 
 // Restore a previously soft-deleted job from the Archive
@@ -4162,21 +4568,36 @@ export async function restoreSingleJob(id: string): Promise<Job | null> {
   const target = existingAll.find(j => j.id === id);
   if (!target) return null;
 
+  const tombstones = await getJobTombstones();
+  if (tombstones.permanentlyDeletedIds.includes(id)) {
+    return null;
+  }
+  if (tombstones.deletedIds.includes(id)) {
+    tombstones.deletedIds = tombstones.deletedIds.filter(d => d !== id);
+    tombstones.seeded = true;
+    await saveJobTombstones(tombstones);
+  }
+
+  const nowIso = new Date().toISOString();
   const restored: Job = {
     ...target,
     isDeleted: false,
     deletedAt: null,
-    updatedAt: new Date().toISOString()
+    restoredAt: nowIso,
+    updatedAt: nowIso
   };
 
   return await upsertSingleJob(restored, 'restore');
 }
 
-// Save all jobs (additive upsert only; never destructively purges cloud documents)
+// Save all jobs (additive upsert only; respects persistent tombstones)
 export async function saveJobs(jobs: Job[]): Promise<void> {
   await initializeJobsDatabase();
+  const tombstones = await getJobTombstones();
+  const permDeletedSet = new Set(tombstones.permanentlyDeletedIds);
+
   const validJobs = (jobs || [])
-    .filter(j => j && typeof j === 'object' && j.id)
+    .filter(j => j && typeof j === 'object' && j.id && !permDeletedSet.has(j.id))
     .map(normalizeJobRecord);
 
   dbCache.jobs = { data: validJobs, timestamp: Date.now() };
@@ -8213,10 +8634,91 @@ export async function backupFileToFirestore(safeName: string, filePath: string):
   }
 }
 
+interface MediaTombstones {
+  deletedIds: string[];
+  deletedFiles: string[];
+  updatedAt?: string;
+}
+
+function readLocalMediaTombstones(): MediaTombstones {
+  const raw = safeReadJsonSync<MediaTombstones>(DELETED_MEDIA_FILE, { deletedIds: [], deletedFiles: [] });
+  return {
+    deletedIds: Array.isArray(raw?.deletedIds) ? raw.deletedIds.map(String) : [],
+    deletedFiles: Array.isArray(raw?.deletedFiles) ? raw.deletedFiles.map(String) : [],
+    updatedAt: raw?.updatedAt
+  };
+}
+
+function writeLocalMediaTombstones(tombstones: MediaTombstones): void {
+  safeWriteJsonSync(DELETED_MEDIA_FILE, {
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    deletedFiles: Array.from(new Set((tombstones.deletedFiles || []).map(String))),
+    updatedAt: tombstones.updatedAt || new Date().toISOString()
+  });
+}
+
+async function getMediaTombstones(): Promise<MediaTombstones> {
+  const local = readLocalMediaTombstones();
+  if (checkCloudStatus()) {
+    try {
+      const snap = await runWithTimeout(getDoc(doc(db, 'metadata', 'media_status')), 8000);
+      if (snap.exists()) {
+        const data = snap.data() as any;
+        const merged: MediaTombstones = {
+          deletedIds: Array.from(new Set([
+            ...(Array.isArray(data?.deletedIds) ? data.deletedIds.map(String) : []),
+            ...local.deletedIds
+          ])),
+          deletedFiles: Array.from(new Set([
+            ...(Array.isArray(data?.deletedFiles) ? data.deletedFiles.map(String) : []),
+            ...local.deletedFiles
+          ])),
+          updatedAt: data?.updatedAt || local.updatedAt
+        };
+        writeLocalMediaTombstones(merged);
+        return merged;
+      }
+    } catch {}
+  }
+  return local;
+}
+
+async function saveMediaTombstones(tombstones: MediaTombstones): Promise<void> {
+  const clean: MediaTombstones = {
+    deletedIds: Array.from(new Set((tombstones.deletedIds || []).map(String))),
+    deletedFiles: Array.from(new Set((tombstones.deletedFiles || []).map(String))),
+    updatedAt: new Date().toISOString()
+  };
+  writeLocalMediaTombstones(clean);
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'metadata', 'media_status'), cleanForFirestore(clean), { merge: true }),
+      OperationType.WRITE,
+      'metadata/media_status',
+      'saveMediaTombstones'
+    );
+  }
+}
+
+export async function deleteFileBackupFromFirestore(safeName: string): Promise<void> {
+  try {
+    if (!db || !safeName) return;
+    const chunksSnap = await runWithTimeout(getDocs(collection(db, 'file_backups', safeName, 'file_chunks')), 10000).catch(() => null);
+    if (chunksSnap && !chunksSnap.empty) {
+      const batch = writeBatch(db);
+      chunksSnap.forEach(cSnap => batch.delete(cSnap.ref));
+      await runWithTimeout(batch.commit(), 10000).catch(() => {});
+    }
+    await runWithTimeout(deleteDoc(doc(db, 'file_backups', safeName)), 10000).catch(() => {});
+  } catch (err) {
+    console.warn(`[FileBackup System] Cleanup warning for "${safeName}":`, err);
+  }
+}
+
 /**
  * 🔄 FILE SYNCHRONIZATION AND DISASTER RECOVERY ENGINE
  * Scans the Firestore cloud file_backups repository and rebuilds any missing uploads.
- * Also uploads any missing local uploads to the cloud. Zero data loss.
+ * Respects deleted-media tombstones so deleted images are never restored.
  */
 export async function syncAndRestoreMissingUploadsFromFirestore(): Promise<void> {
   try {
@@ -8232,11 +8734,18 @@ export async function syncAndRestoreMissingUploadsFromFirestore(): Promise<void>
 
     console.log('[FileBackup System] 🔄 Initiating cloud upload recovery & backup synchronization...');
     
-    // Fetch all records from Firestore 'file_backups' collection
-    const querySnapshot = await runWithTimeout(getDocs(collection(db, 'file_backups')), 20000);
+    const [querySnapshot, mediaTombstones] = await Promise.all([
+      runWithTimeout(getDocs(collection(db, 'file_backups')), 20000),
+      getMediaTombstones()
+    ]);
+    const deletedFilesSet = new Set(mediaTombstones.deletedFiles);
     const cloudFilesMap = new Map<string, any>();
     
     querySnapshot.forEach(docSnap => {
+      if (deletedFilesSet.has(docSnap.id)) {
+        deleteFileBackupFromFirestore(docSnap.id).catch(() => {});
+        return;
+      }
       cloudFilesMap.set(docSnap.id, docSnap.data());
     });
 
@@ -8291,7 +8800,7 @@ export async function syncAndRestoreMissingUploadsFromFirestore(): Promise<void>
     let autoBackupCount = 0;
     
     for (const file of localFiles) {
-      if (file === '.' || file === '..') continue;
+      if (file === '.' || file === '..' || deletedFilesSet.has(file)) continue;
       const localPath = path.join(uploadsDir, file);
       
       // Skip directories
@@ -8325,6 +8834,11 @@ export async function syncAndRestoreMissingUploadsFromFirestore(): Promise<void>
  */
 export async function restoreSingleFileFromFirestore(fileName: string): Promise<boolean> {
   try {
+    const localTombstones = readLocalMediaTombstones();
+    if (localTombstones.deletedFiles.includes(fileName)) {
+      return false;
+    }
+
     const uploadsDir = path.join(process.cwd(), 'uploads');
     if (!fs.existsSync(uploadsDir)) {
       fs.mkdirSync(uploadsDir, { recursive: true });
@@ -8378,20 +8892,39 @@ export async function restoreSingleFileFromFirestore(fileName: string): Promise<
 
 // --- MEDIA LIBRARY STORAGE METHODS ---
 
-// Get all media library items
-export async function getMediaItems(): Promise<MediaItem[]> {
+// Get all media library items (filters out tombstoned items so deleted images never return)
+export async function getMediaItems(forceCloudRefresh = false): Promise<MediaItem[]> {
+  const localTombstones = readLocalMediaTombstones();
+  const localDeletedSet = new Set(localTombstones.deletedIds);
+
   // Check in-memory cache first
-  if (dbCache.media && (Date.now() - dbCache.media.timestamp < CACHE_TTL_MS)) {
-    return dbCache.media.data;
+  if (!forceCloudRefresh && dbCache.media && (Date.now() - dbCache.media.timestamp < CACHE_TTL_MS)) {
+    return dbCache.media.data.filter(m => !localDeletedSet.has(m.id));
   }
 
   if (checkCloudStatus()) {
     try {
-      const snapshot = await runWithTimeout(getDocs(collection(db, 'media_library')), 8000);
+      const [snapshot, tombstones] = await Promise.all([
+        runWithTimeout(getDocs(collection(db, 'media_library')), 8000),
+        getMediaTombstones()
+      ]);
+      const deletedIdsSet = new Set(tombstones.deletedIds);
       const items: MediaItem[] = [];
+      const zombieDocsToDelete: any[] = [];
+
       snapshot.forEach(docSnap => {
+        if (deletedIdsSet.has(docSnap.id)) {
+          zombieDocsToDelete.push(docSnap.ref);
+          return;
+        }
         items.push(docSnap.data() as MediaItem);
       });
+
+      if (zombieDocsToDelete.length > 0) {
+        const cleanBatch = writeBatch(db);
+        zombieDocsToDelete.forEach(ref => cleanBatch.delete(ref));
+        cleanBatch.commit().catch(() => {});
+      }
 
       // Sort by uploadedAt descending (newest first)
       items.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
@@ -8409,10 +8942,78 @@ export async function getMediaItems(): Promise<MediaItem[]> {
     }
   }
 
-  const items = safeReadJsonSync<MediaItem[]>(MEDIA_FILE, []);
+  const items = safeReadJsonSync<MediaItem[]>(MEDIA_FILE, []).filter(m => !localDeletedSet.has(m.id));
   items.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
   dbCache.media = { data: items, timestamp: Date.now() };
   return items;
+}
+
+// Atomic single-item create/upsert in Media Library (never rewrites stale items from cache)
+export async function upsertSingleMediaItem(item: MediaItem): Promise<MediaItem> {
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => setDoc(doc(db, 'media_library', item.id), cleanForFirestore(item)),
+      OperationType.WRITE,
+      `media_library/${item.id}`,
+      `upsertSingleMediaItem(${item.id})`
+    );
+  }
+
+  const current = await getMediaItems(true);
+  const exists = current.some(i => i.id === item.id);
+  const next = exists ? current.map(i => (i.id === item.id ? item : i)) : [item, ...current];
+  next.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  dbCache.media = { data: next, timestamp: Date.now() };
+  safeWriteJsonSync(MEDIA_FILE, next);
+  return item;
+}
+
+// Atomic permanent delete for Media Library item + its cloud file_backup when unreferenced
+export async function deleteSingleMediaItem(id: string): Promise<MediaItem | null> {
+  const items = await getMediaItems(true);
+  const target = items.find(item => item.id === id);
+  if (!target) return null;
+
+  const next = items.filter(item => item.id !== id);
+  dbCache.media = { data: next, timestamp: Date.now() };
+  safeWriteJsonSync(MEDIA_FILE, next);
+
+  if (db) {
+    await commitCloudWriteWithRetry(
+      () => deleteDoc(doc(db, 'media_library', id)),
+      OperationType.WRITE,
+      `media_library/${id}`,
+      `deleteSingleMediaItem(${id})`
+    );
+  }
+
+  const tombstones = await getMediaTombstones();
+  if (!tombstones.deletedIds.includes(id)) {
+    tombstones.deletedIds.push(id);
+  }
+
+  // Check if underlying /uploads/ file can also be permanently deleted
+  if (target.url && target.url.startsWith('/uploads/')) {
+    const fileName = path.basename(target.url);
+    const stillUsedByMedia = next.some(m => m.url === target.url);
+    const allJobs = await getJobs(true).catch(() => [] as Job[]);
+    const stillUsedByJobs = allJobs.some(j => j.imageUrl === target.url);
+    if (!stillUsedByMedia && !stillUsedByJobs) {
+      if (!tombstones.deletedFiles.includes(fileName)) {
+        tombstones.deletedFiles.push(fileName);
+      }
+      const filePath = path.join(process.cwd(), 'uploads', fileName);
+      if (fs.existsSync(filePath)) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {}
+      }
+      await deleteFileBackupFromFirestore(fileName);
+    }
+  }
+
+  await saveMediaTombstones(tombstones);
+  return target;
 }
 
 // Save all media library items or update them

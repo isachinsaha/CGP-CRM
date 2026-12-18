@@ -2276,15 +2276,11 @@ export default function App() {
                   className="w-full text-xs px-3 py-1.5 rounded-lg border border-accent-emerald bg-slate-950 text-accent-emerald font-extrabold focus:outline-none focus:ring-1 focus:ring-accent-emerald"
                 >
                   <option value="" className="bg-slate-900 text-slate-300">-- Leave Unassigned --</option>
-                  {coordinatorsList && coordinatorsList.length > 0 ? (
-                    coordinatorsList.filter(c => c.role === 'agent').map(coord => (
+                  {(coordinatorsList || [])
+                    .filter(c => c.role === 'agent' && !c.isDeleted)
+                    .map(coord => (
                       <option key={coord.id} value={coord.username} className="bg-slate-900 text-slate-100">{coord.displayName} (Telecaller)</option>
-                    ))
-                  ) : (
-                    ['Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'].map(coord => (
-                      <option key={coord} value={coord} className="bg-slate-900 text-slate-100">{coord} (Telecaller)</option>
-                    ))
-                  )}
+                    ))}
                 </select>
               </div>
 

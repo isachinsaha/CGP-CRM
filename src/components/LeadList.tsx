@@ -32,11 +32,6 @@ interface LeadListProps {
   metaTags?: string[];
 }
 
-const COORDINATORS = [
-  'Joyce', 'Sarina', 'Shreya', 'Edenla', 'Priya', 
-  'Monika', 'Sangita', 'Anjali', 'Dechen', 'Rinzing'
-];
-
 export default function LeadList({ 
   leads, 
   onSelectLead, 
@@ -671,21 +666,14 @@ export default function LeadList({
       { value: 'All', label: '👤 All Coordinators' },
       { value: 'Unassigned', label: '👤 Unassigned Only' }
     ];
-    if (coordinators && coordinators.length > 0) {
-      coordinators.forEach(coord => {
+    (coordinators || [])
+      .filter(coord => !coord.isDeleted)
+      .forEach(coord => {
         list.push({
           value: coord.username,
           label: `👤 ${coord.displayName.toUpperCase()}`
         });
       });
-    } else {
-      COORDINATORS.forEach(coord => {
-        list.push({
-          value: coord,
-          label: `👤 ${coord.toUpperCase()}`
-        });
-      });
-    }
     return list;
   }, [coordinators]);
 
@@ -1802,19 +1790,13 @@ export default function LeadList({
               className="text-xs px-3 py-1.5 rounded-lg border border-slate-750 bg-slate-900 text-slate-100 font-black focus:ring-1 focus:ring-accent-purple focus:outline-none cursor-pointer uppercase"
             >
               <option value="">-- Select Coordinator Agent --</option>
-              {coordinators && coordinators.length > 0 ? (
-                coordinators.map((coord) => (
+              {(coordinators || [])
+                .filter(coord => !coord.isDeleted)
+                .map((coord) => (
                   <option key={coord.id} value={coord.username}>
                     📢 {coord.displayName.toUpperCase()}
                   </option>
-                ))
-              ) : (
-                COORDINATORS.map((coord) => (
-                  <option key={coord} value={coord}>
-                    📢 {coord.toUpperCase()}
-                  </option>
-                ))
-              )}
+                ))}
             </select>
             <button
               type="button"
@@ -2194,26 +2176,19 @@ export default function LeadList({
                               const raw = String(lead.assignedTo || '').trim();
                               if (!raw || raw.toLowerCase() === 'unassigned') return '';
                               const lower = raw.toLowerCase();
-                              if (coordinators && coordinators.length > 0) {
-                                const hit = coordinators.find(c => c.username.toLowerCase() === lower || (c.displayName && c.displayName.toLowerCase() === lower));
-                                return hit ? hit.username : raw;
-                              }
-                              const hitFallback = COORDINATORS.find(c => c.toLowerCase() === lower);
-                              return hitFallback || raw;
+                              const activeCoords = (coordinators || []).filter(c => !c.isDeleted);
+                              const hit = activeCoords.find(c => c.username.toLowerCase() === lower || (c.displayName && c.displayName.toLowerCase() === lower));
+                              return hit ? hit.username : raw;
                             })()}
                             onChange={(e) => handleInlineUpdate(lead.id, { assignedTo: e.target.value }, lead)}
                             className="text-[10px] font-extrabold rounded px-2 py-1 focus:outline-none border border-slate-700 bg-slate-900 text-slate-300 focus:ring-accent-purple cursor-pointer w-full"
                           >
                             <option value="">Unassigned</option>
-                            {coordinators && coordinators.length > 0 ? (
-                              coordinators.map(coord => (
+                            {(coordinators || [])
+                              .filter(c => !c.isDeleted)
+                              .map(coord => (
                                 <option key={coord.id} value={coord.username}>{coord.displayName}</option>
-                              ))
-                            ) : (
-                              COORDINATORS.map(coord => (
-                                <option key={coord} value={coord}>{coord}</option>
-                              ))
-                            )}
+                              ))}
                           </select>
                         ) : (
                           <div>

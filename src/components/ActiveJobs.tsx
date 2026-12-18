@@ -535,6 +535,8 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [loadingArchived, setLoadingArchived] = useState(false);
   const [restoringJobId, setRestoringJobId] = useState<string | null>(null);
+  const [confirmPermanentDeleteJobId, setConfirmPermanentDeleteJobId] = useState<string | null>(null);
+  const [permanentDeletingJobId, setPermanentDeletingJobId] = useState<string | null>(null);
 
   // Important Updates states
   const [updates, setUpdates] = useState<ImportantUpdate[]>([]);
@@ -793,6 +795,26 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
       setError((err as Error).message);
     } finally {
       setRestoringJobId(null);
+    }
+  };
+
+  // Permanently delete an archived job and purge its creative backup/tombstone
+  const handlePermanentDeleteJob = async (jobId: string) => {
+    setPermanentDeletingJobId(jobId);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/permanent`, {
+        method: 'DELETE'
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to permanently delete job.');
+      }
+      setConfirmPermanentDeleteJobId(null);
+      await fetchArchivedJobs();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPermanentDeletingJobId(null);
     }
   };
 
@@ -2907,19 +2929,47 @@ export default function ActiveJobs({ currentUser, countries, view }: ActiveJobsP
                             Archived: {job.deletedAt ? new Date(job.deletedAt).toLocaleString() : new Date(job.createdAt).toLocaleDateString()}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          disabled={restoringJobId === job.id}
-                          onClick={() => handleRestoreJob(job.id)}
-                          className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-black inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 disabled:opacity-50"
-                        >
-                          {restoringJobId === job.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={restoringJobId === job.id || permanentDeletingJobId === job.id}
+                            onClick={() => handleRestoreJob(job.id)}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-black inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                          >
+                            {restoringJobId === job.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            )}
+                            Restore
+                          </button>
+                          {confirmPermanentDeleteJobId === job.id ? (
+                            <button
+                              type="button"
+                              disabled={permanentDeletingJobId === job.id}
+                              onClick={() => handlePermanentDeleteJob(job.id)}
+                              className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                              title="Click again to permanently delete"
+                            >
+                              {permanentDeletingJobId === job.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                              Confirm
+                            </button>
                           ) : (
-                            <RotateCcw className="w-3.5 h-3.5" />
+                            <button
+                              type="button"
+                              disabled={restoringJobId === job.id || permanentDeletingJobId === job.id}
+                              onClick={() => setConfirmPermanentDeleteJobId(job.id)}
+                              className="p-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-400 transition cursor-pointer disabled:opacity-50"
+                              title="Delete permanently"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           )}
-                          Restore
-                        </button>
+                        </div>
                       </div>
                     );
                   })}

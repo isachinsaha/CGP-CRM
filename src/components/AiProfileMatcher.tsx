@@ -642,7 +642,7 @@ export default function AiProfileMatcher({
           <div className="flex justify-start">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl px-4 py-3 inline-flex items-center gap-2.5 text-sm text-slate-300">
               <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
-              <span>Checking your leads fast...</span>
+              <span>Analyzing profiles with AI...</span>
             </div>
           </div>
         )}
