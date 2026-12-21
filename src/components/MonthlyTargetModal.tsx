@@ -24,6 +24,162 @@ const formatINR = (amount: number): string => {
   return '₹' + Math.round(Number(amount) || 0).toLocaleString('en-IN');
 };
 
+const WalkingDoodle: React.FC<{ pace: 'slow' | 'normal' | 'fast'; muted?: boolean }> = ({
+  pace,
+  muted = false,
+}) => {
+  const paceClass =
+    pace === 'fast'
+      ? 'target-walker-fast'
+      : pace === 'slow'
+        ? 'target-walker-slow'
+        : '';
+  const bobClass =
+    pace === 'fast'
+      ? 'target-walker-bob-fast'
+      : pace === 'slow'
+        ? 'target-walker-bob-slow'
+        : 'target-walker-bob';
+  const strokeColor = muted ? '#94a3b8' : '#ffffff';
+
+  return (
+    <span
+      aria-hidden="true"
+      className={`pointer-events-none inline-flex h-5 w-6 shrink-0 items-center justify-center ${paceClass}`}
+    >
+      <svg
+        viewBox="0 0 24 20"
+        className={`h-5 w-6 overflow-visible ${bobClass}`}
+        fill="none"
+      >
+        {/* Subtle grounded shadow */}
+        <ellipse cx="12" cy="18.3" rx="4.4" ry="0.85" fill={strokeColor} opacity="0.2" />
+
+        {/* Back arm swinging behind */}
+        <path
+          d="M12 7.7L9.8 10L8.8 11.5"
+          stroke={strokeColor}
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity="0.58"
+          className="target-limb-arm-b"
+        />
+
+        {/* Back leg pushing off left */}
+        <path
+          d="M12 12L10.3 14.8L9 17.5"
+          stroke={strokeColor}
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity="0.6"
+          className="target-limb-leg-b"
+        />
+
+        {/* Upright straight torso */}
+        <line
+          x1="12"
+          y1="6.7"
+          x2="12"
+          y2="12"
+          stroke={strokeColor}
+          strokeWidth="2.3"
+          strokeLinecap="round"
+        />
+
+        {/* Head aligned straight above torso */}
+        <circle cx="12.2" cy="3.8" r="2.2" fill={strokeColor} />
+
+        {/* Front leg stepping clearly forward to the right */}
+        <path
+          d="M12 12L14 14.7L15 17.5"
+          stroke={strokeColor}
+          strokeWidth="2.05"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="target-limb-leg-a"
+        />
+
+        {/* Front arm swinging forward to the right */}
+        <path
+          d="M12 7.7L14.2 9.7L15.6 9.1"
+          stroke={strokeColor}
+          strokeWidth="1.85"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="target-limb-arm-a"
+        />
+      </svg>
+    </span>
+  );
+};
+
+const HappyBurstDoodle: React.FC = () => {
+  return (
+    <span
+      aria-hidden="true"
+      className="pointer-events-none inline-flex h-6 w-10 shrink-0 items-center justify-center"
+    >
+      <svg viewBox="0 0 40 24" className="h-6 w-10 overflow-visible" fill="none">
+        {/* Mini confetti blasting outward inside the bar */}
+        <circle cx="15" cy="9" r="1.4" fill="#fde047" className="target-confetti-lu" />
+        <rect
+          x="12.5"
+          y="11"
+          width="3"
+          height="1.6"
+          rx="0.8"
+          fill="#fb7185"
+          className="target-confetti-l"
+        />
+        <circle cx="15" cy="15.5" r="1.3" fill="#38bdf8" className="target-confetti-ld" />
+        <circle cx="25.5" cy="9" r="1.3" fill="#f9a8d4" className="target-confetti-ru" />
+        <circle cx="25.5" cy="15.5" r="1.3" fill="#fde047" className="target-confetti-rd" />
+
+        {/* Cheerful beaming face */}
+        <g className="target-happy-pop">
+          <circle
+            cx="20"
+            cy="12"
+            r="7.4"
+            fill="#facc15"
+            stroke="#fef08a"
+            strokeWidth="1.1"
+          />
+          {/* Rosy cheeks */}
+          <circle cx="16.2" cy="13.2" r="1.15" fill="#fb7185" opacity="0.55" />
+          <circle cx="23.8" cy="13.2" r="1.15" fill="#fb7185" opacity="0.55" />
+          {/* Happy curved eyes */}
+          <path
+            d="M16.4 10.6C16.8 9.6 17.9 9.6 18.3 10.6"
+            stroke="#422006"
+            strokeWidth="1.35"
+            strokeLinecap="round"
+          />
+          <path
+            d="M21.7 10.6C22.1 9.6 23.2 9.6 23.6 10.6"
+            stroke="#422006"
+            strokeWidth="1.35"
+            strokeLinecap="round"
+          />
+          {/* Big happy smile */}
+          <path
+            d="M16.8 13.7C17.6 15.8 22.4 15.8 23.2 13.7"
+            fill="#422006"
+          />
+          <path
+            d="M17.8 14.9C18.8 15.6 21.2 15.6 22.2 14.9"
+            stroke="#fb7185"
+            strokeWidth="1"
+            strokeLinecap="round"
+          />
+        </g>
+      </svg>
+    </span>
+  );
+};
+
 export const MonthlyTargetModal: React.FC<MonthlyTargetModalProps> = ({
   isOpen = true,
   onClose = () => {},
@@ -217,7 +373,7 @@ export const MonthlyTargetModal: React.FC<MonthlyTargetModalProps> = ({
 
                 {/* Col 2: Full-Pill Progress Bar */}
                 <div
-                  className="relative h-8 w-full overflow-hidden rounded-full border border-white/[0.05] bg-[#060914] p-0.5"
+                  className="relative flex h-8 w-full items-center overflow-hidden rounded-full border border-white/[0.05] bg-[#060914] p-0.5"
                   role="progressbar"
                   aria-valuenow={Math.min(100, displayPct)}
                   aria-valuemin={0}
@@ -225,19 +381,42 @@ export const MonthlyTargetModal: React.FC<MonthlyTargetModalProps> = ({
                   aria-label={`${member.name} collection progress ${displayPct}%`}
                 >
                   {isActive ? (
-                    <div
-                      style={{ width: `${Math.max(barWidth, 8)}%` }}
-                      className={`flex h-full items-center rounded-full px-3 transition-all duration-500 ease-out ${barFillClass}`}
-                    >
-                      <span className="text-[11px] font-bold tabular-nums text-white drop-shadow-sm">
-                        {displayPct}%
-                      </span>
-                    </div>
+                    <>
+                      <div
+                        style={{ width: `${Math.max(barWidth, 8)}%` }}
+                        className={`relative flex h-full shrink-0 items-center justify-between overflow-hidden rounded-full pl-3 pr-1.5 transition-all duration-500 ease-out ${barFillClass}`}
+                      >
+                        {isTargetMet && (
+                          <span
+                            aria-hidden="true"
+                            className="target-bar-shine-sweep pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/25 to-transparent"
+                          />
+                        )}
+                        <span className="relative z-10 text-[11px] font-bold tabular-nums text-white drop-shadow-sm">
+                          {displayPct}%
+                        </span>
+                        {isTargetMet ? (
+                          <span className="relative z-10 flex items-center">
+                            <HappyBurstDoodle />
+                          </span>
+                        ) : barWidth >= 14 ? (
+                          <span className="relative z-10 flex items-center pr-0.5">
+                            <WalkingDoodle pace={rawPct >= 70 ? 'fast' : 'normal'} />
+                          </span>
+                        ) : null}
+                      </div>
+                      {!isTargetMet && barWidth < 14 && (
+                        <span className="flex items-center pl-1.5">
+                          <WalkingDoodle pace="normal" />
+                        </span>
+                      )}
+                    </>
                   ) : (
-                    <div className="flex h-full items-center px-3.5">
+                    <div className="flex h-full items-center gap-2 px-3.5">
                       <span className="text-[11px] font-semibold tabular-nums text-slate-500">
                         0%
                       </span>
+                      <WalkingDoodle pace="slow" muted />
                     </div>
                   )}
                 </div>

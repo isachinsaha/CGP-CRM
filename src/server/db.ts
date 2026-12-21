@@ -22,7 +22,7 @@ import {
 } from 'firebase/firestore';
 import type { Lead, Message, LeadStage, StatSummary, Coordinator, Job, ImportantUpdate, Wallet, WalletTransaction, IncentiveRule, WhatsAppTemplate, WhatsAppAutoReplySettings, MediaItem, AppNotification, MonthlyTargetSettings, MonthlyTargetProgress, LeadAuditEntry, CloudBackupSnapshotMeta, IncentiveSlab, RevenueTargetSettings, RevenueTargetSummary, CoordinatorRevenueProgress, OpsPaymentEntry } from '../types.ts';
 import { getEffectiveIntake } from '../utils.ts';
-import { getOpsPaymentEntries, startOpsPaymentsRealtimeListener } from './opsSync.ts';
+import { getOpsPaymentEntries, isGamcaPaymentStage, startOpsPaymentsRealtimeListener } from './opsSync.ts';
 
 // Configure Firebase SDK to only log errors, suppressing gRPC connection warnings
 setLogLevel('error');
@@ -7264,9 +7264,12 @@ function normalizeIsoDateString(raw?: string): string {
 }
 
 function isEligibleEntryForNewIncentive(
-  entry: { candidateId?: string; enrollNo?: string; candidateName?: string; coordinatorUsername?: string; enrollmentDate?: string },
+  entry: { candidateId?: string; enrollNo?: string; candidateName?: string; coordinatorUsername?: string; enrollmentDate?: string; stageName?: string },
   settings: RevenueTargetSettings
 ): boolean {
+  if (isGamcaPaymentStage(entry.stageName)) {
+    return false;
+  }
   const cutoff = normalizeIsoDateString(settings.eligibleEnrollmentFromDate) || '2026-12-01';
   const exceptions = new Set(
     ['CGP-2775', 'SADEN-TAMANG-30-11-2026', ...(settings.eligibleCandidateExceptions || [])]

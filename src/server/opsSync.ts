@@ -69,6 +69,16 @@ export function normalizeOpsCoordinatorName(rawCoord: string | undefined | null)
   return primary;
 }
 
+export function isGamcaPaymentStage(
+  stageName?: string,
+  ps?: { isGamca?: boolean; type?: string; category?: string; feeType?: string }
+): boolean {
+  if (String(stageName || '').toLowerCase().includes('gamca')) return true;
+  if (ps?.isGamca === true) return true;
+  const tag = String(ps?.type || ps?.category || ps?.feeType || '').trim().toLowerCase();
+  return tag === 'gamca' || tag === 'gamca_fee' || tag === 'gamca_medical';
+}
+
 function parseMonthKeyFromPayment(paidDate?: string, targetMonth?: string): { effectiveMonth: string; effectiveDate: string } {
   const cleanPaid = String(paidDate || '').trim();
   const cleanTarget = String(targetMonth || '').trim();
@@ -115,13 +125,17 @@ function parseCandidatesDocsToEntries(docs: Array<{ id: string; data: () => any 
     const candidateId = String(d.id || docSnap.id || '').trim();
     const coordinatorRaw = String(d.coordinator || '').trim();
     const coordinatorUsername = normalizeOpsCoordinatorName(coordinatorRaw);
-    const totalSellingFee = Number(d.sellingFee || 0) + Number(d.gamcaSellingFee || 0);
+    // Exclude GAMCA medical fee from target selling fee (track core service fee only)
+    const totalSellingFee = Number(d.sellingFee || 0);
     const schedule = Array.isArray(d.paymentSchedule) ? d.paymentSchedule : [];
 
     for (const ps of schedule) {
       if (!ps) continue;
       const stageName = String(ps.stageName || 'Installment').trim();
-      if (stageName.toLowerCase().includes('refund')) continue;
+      const stageLower = stageName.toLowerCase();
+      if (stageLower.includes('refund')) continue;
+      // Exclude GAMCA fee payments so they never count toward coordinator monthly targets
+      if (isGamcaPaymentStage(stageName, ps)) continue;
 
       const amount = Number(ps.amount) || 0;
       if (amount <= 0) continue;
@@ -179,7 +193,10 @@ function readDiskOpsCache(): OpsCachePayload | null {
     const raw = fs.readFileSync(OPS_CACHE_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     if (parsed && Array.isArray(parsed.entries)) {
-      return parsed as OpsCachePayload;
+      return {
+        ...parsed,
+        entries: parsed.entries.filter((e: OpsPaymentEntry) => !isGamcaPaymentStage(e?.stageName))
+      } as OpsCachePayload;
     }
   } catch {}
   return null;

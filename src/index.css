@@ -257,3 +257,172 @@ html.dark body, .dark body {
 .shadow-premium {
   box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.15);
 }
+
+/* Monthly Target Progress Bar Doodles */
+@keyframes target-walk-bob {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.5px); }
+}
+
+@keyframes target-leg-front {
+  0%, 100% { transform: rotate(-16deg); }
+  50% { transform: rotate(22deg); }
+}
+
+@keyframes target-leg-back {
+  0%, 100% { transform: rotate(22deg); }
+  50% { transform: rotate(-16deg); }
+}
+
+@keyframes target-arm-front {
+  0%, 100% { transform: rotate(18deg); }
+  50% { transform: rotate(-18deg); }
+}
+
+@keyframes target-arm-back {
+  0%, 100% { transform: rotate(-18deg); }
+  50% { transform: rotate(18deg); }
+}
+
+@keyframes target-face-pop {
+  0%, 100% { transform: scale(1) translateY(0px); }
+  50% { transform: scale(1.09) translateY(-0.5px); }
+}
+
+@keyframes target-burst-left-up {
+  0% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+  22% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-11px, -7px) scale(1.05); }
+}
+
+@keyframes target-burst-left {
+  0% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+  22% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-13px, 1px) scale(1.05); }
+}
+
+@keyframes target-burst-left-down {
+  0% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+  22% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-10px, 7px) scale(1.05); }
+}
+
+@keyframes target-burst-right-up {
+  0% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+  22% { opacity: 1; }
+  100% { opacity: 0; transform: translate(9px, -7px) scale(1.05); }
+}
+
+@keyframes target-burst-right-down {
+  0% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+  22% { opacity: 1; }
+  100% { opacity: 0; transform: translate(9px, 7px) scale(1.05); }
+}
+
+@keyframes target-bar-shine {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(260%); }
+}
+
+.target-walker-bob {
+  animation: target-walk-bob 0.55s ease-in-out infinite;
+  transform-origin: center;
+}
+
+.target-walker-bob-fast {
+  animation: target-walk-bob 0.38s ease-in-out infinite;
+  transform-origin: center;
+}
+
+.target-walker-bob-slow {
+  animation: target-walk-bob 1.1s ease-in-out infinite;
+  transform-origin: center;
+}
+
+.target-limb-leg-a {
+  transform-origin: 12px 12px;
+  animation: target-leg-front 0.55s ease-in-out infinite;
+}
+
+.target-limb-leg-b {
+  transform-origin: 12px 12px;
+  animation: target-leg-back 0.55s ease-in-out infinite;
+}
+
+.target-limb-arm-a {
+  transform-origin: 12px 7.7px;
+  animation: target-arm-front 0.55s ease-in-out infinite;
+}
+
+.target-limb-arm-b {
+  transform-origin: 12px 7.7px;
+  animation: target-arm-back 0.55s ease-in-out infinite;
+}
+
+.target-walker-fast .target-limb-leg-a,
+.target-walker-fast .target-limb-leg-b,
+.target-walker-fast .target-limb-arm-a,
+.target-walker-fast .target-limb-arm-b {
+  animation-duration: 0.38s;
+}
+
+.target-walker-slow .target-limb-leg-a,
+.target-walker-slow .target-limb-leg-b,
+.target-walker-slow .target-limb-arm-a,
+.target-walker-slow .target-limb-arm-b {
+  animation-duration: 1.1s;
+}
+
+.target-happy-pop {
+  transform-origin: 20px 12px;
+  animation: target-face-pop 1.3s ease-in-out infinite;
+}
+
+.target-confetti-lu {
+  transform-origin: 20px 12px;
+  animation: target-burst-left-up 1.25s ease-out infinite;
+}
+
+.target-confetti-l {
+  transform-origin: 20px 12px;
+  animation: target-burst-left 1.25s ease-out 0.2s infinite;
+}
+
+.target-confetti-ld {
+  transform-origin: 20px 12px;
+  animation: target-burst-left-down 1.25s ease-out 0.4s infinite;
+}
+
+.target-confetti-ru {
+  transform-origin: 20px 12px;
+  animation: target-burst-right-up 1.25s ease-out 0.15s infinite;
+}
+
+.target-confetti-rd {
+  transform-origin: 20px 12px;
+  animation: target-burst-right-down 1.25s ease-out 0.5s infinite;
+}
+
+.target-bar-shine-sweep {
+  animation: target-bar-shine 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .target-walker-bob,
+  .target-walker-bob-fast,
+  .target-walker-bob-slow,
+  .target-limb-leg-a,
+  .target-limb-leg-b,
+  .target-limb-arm-a,
+  .target-limb-arm-b,
+  .target-happy-pop,
+  .target-confetti-lu,
+  .target-confetti-l,
+  .target-confetti-ld,
+  .target-confetti-ru,
+  .target-confetti-rd,
+  .target-bar-shine-sweep {
+    animation: none;
+  }
+}
+
