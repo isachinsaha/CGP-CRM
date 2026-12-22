@@ -32,6 +32,7 @@ import {
   mergeLeadProfiles,
   mergeMessagesList,
   mergeTimelineList,
+  getNextIntakeSerialNo,
   saveCoordinators, 
   initializeCoordinatorsDatabase, 
   getJobs, 
@@ -1730,14 +1731,15 @@ app.post('/api/leads/bulk-assign', async (req, res) => {
     const nowIso = new Date().toISOString();
     const todayDate = nowIso.split('T')[0];
     const hasRealCoordinator = targetCoord !== '' && targetCoord.toLowerCase() !== 'unassigned' && targetCoord.toLowerCase() !== 'all';
-    const allowUnassign = req.body.allowUnassign === true;
+    const isAdminForBulk = await checkIsAdmin(req);
+    const allowUnassign = req.body.allowUnassign === true && isAdminForBulk;
 
-    let intakeSequence = leads.filter(l => l.intake && l.serialNo).length;
+    const reservedSerials = new Set<string>();
     const modifiedLeads = await updateMultipleLeads(
       leadIds.map(String),
       (lead) => {
         if (hasAssignedCoordinator(lead) && !hasRealCoordinator && !allowUnassign) {
-          console.warn(`[BulkAssign] Blocked unassign of "${lead.assignedTo}" on ${lead.id} without allowUnassign=true.`);
+          console.warn(`[BulkAssign] Blocked unassign of "${lead.assignedTo}" on ${lead.id} without admin allowUnassign=true.`);
           return null;
         }
         const prevCoordinator = lead.assignedTo || 'Unassigned';
@@ -1768,14 +1770,13 @@ app.post('/api/leads/bulk-assign', async (req, res) => {
         if (hasRealCoordinator) {
           lead.intake = true;
           if (!lead.serialNo) {
-            intakeSequence++;
-            lead.serialNo = `INQ-${1000 + intakeSequence}`;
+            lead.serialNo = getNextIntakeSerialNo(undefined, reservedSerials);
           }
         }
 
         return lead;
       },
-      { auditMeta: { actor, sourceView: 'bulk_assign' } }
+      { allowExplicitUnassign: allowUnassign, auditMeta: { actor, sourceView: 'bulk_assign' } }
     );
 
     const updatedCount = modifiedLeads.length;
@@ -1990,7 +1991,7 @@ app.post('/api/sla/reassign-overdue', async (req, res) => {
       return;
     }
 
-    let intakeSequence = allLeads.filter((l) => l.intake && l.serialNo).length;
+    const reservedSerials = new Set<string>();
     const modifiedLeads = await updateMultipleLeads(
       leadIdsToUpdate,
       (lead) => {
@@ -2022,8 +2023,7 @@ app.post('/api/sla/reassign-overdue', async (req, res) => {
         lead.assignDate = todayDate;
         lead.intake = true;
         if (!lead.serialNo) {
-          intakeSequence++;
-          lead.serialNo = `INQ-${1000 + intakeSequence}`;
+          lead.serialNo = getNextIntakeSerialNo(undefined, reservedSerials);
         }
         return lead;
       },
@@ -3073,6 +3073,20 @@ app.put('/api/leads/:id', async (req, res) => {
       if (clearedRemarksList) return clearedRemarksList.includes(field);
       return req.body.allowClearRemarks === true;
     };
+    const explicitClearFields: string[] = clearedRemarksList
+      ? [...clearedRemarksList]
+      : (req.body.allowClearRemarks === true ? ['remarks1', 'remarks2', 'remarks3', 'adminRemarks', 'notes'] : []);
+    // Permit intentional Recycle Bin document removal when deletedDocuments grows
+    const prevDeletedDocsLen = Array.isArray((snapshotLead as any).deletedDocuments) ? (snapshotLead as any).deletedDocuments.length : 0;
+    const nextDeletedDocsLen = Array.isArray(deletedDocuments) ? deletedDocuments.length : prevDeletedDocsLen;
+    if (nextDeletedDocsLen > prevDeletedDocsLen) {
+      if (passportCopyUrl !== undefined && String(passportCopyUrl).trim() === '') {
+        explicitClearFields.push('passportCopyUrl', 'passportCopyName');
+      }
+      if (resumeUrl !== undefined && String(resumeUrl).trim() === '') {
+        explicitClearFields.push('resumeUrl', 'resumeName');
+      }
+    }
 
     const actorRole = req.headers['x-user-role'] || 'user';
     const rawAgentIdHeader = (req.headers['x-agent-id'] as string) || '';
@@ -3166,12 +3180,11 @@ app.put('/api/leads/:id', async (req, res) => {
             lead.assignedFrom = 'whatsapp_chat_menu';
           }
 
-          // Automatically set intake to true and generate serialNo when assigned to a real coordinator
+          // Automatically set intake to true and generate strictly monotonic serialNo when assigned to a real coordinator
           if (nextHasRealCoord) {
             lead.intake = true;
             if (!lead.serialNo) {
-              const sequence = leads.filter(l => l.intake && l.serialNo).length + 1;
-              lead.serialNo = `INQ-${1000 + sequence}`;
+              lead.serialNo = getNextIntakeSerialNo();
             }
           }
         }
@@ -3330,8 +3343,7 @@ app.put('/api/leads/:id', async (req, res) => {
       if (intake !== undefined) {
         lead.intake = Boolean(intake);
         if (Boolean(intake) && !lead.serialNo) {
-          const sequence = leads.filter(l => l.intake && l.serialNo).length + 1;
-          lead.serialNo = `INQ-${1000 + sequence}`;
+          lead.serialNo = getNextIntakeSerialNo();
         }
       }
 
@@ -3386,7 +3398,9 @@ app.put('/api/leads/:id', async (req, res) => {
       lead.updatedAt = new Date().toISOString();
       return lead;
     }, {
-      skipRemotePull: auditSourceView === 'spreadsheet' || auditSourceView === 'pipeline_board',
+      allowExplicitUnassign,
+      allowExplicitClearFields: explicitClearFields,
+      allowExplicitStageReset: isAdminActorForPut && stage === 'new',
       auditMeta: {
         actor: auditActor,
         sourceView: auditSourceView
@@ -4244,7 +4258,7 @@ app.post('/api/leads/:id/read', async (req, res) => {
         lead.updatedAt = new Date().toISOString();
       }
       return lead;
-    }, { skipRemotePull: true, allowDeferredSync: true });
+    }, { allowDeferredSync: true, patchFields: ['messages'] });
 
     if (!updatedLead) {
       res.status(404).json({ error: 'Lead not found' });
@@ -4377,7 +4391,7 @@ app.post('/api/leads/:id/messages', async (req, res) => {
 
       targetLead.updatedAt = new Date().toISOString();
       return targetLead;
-    }, { skipRemotePull: true });
+    }, { patchFields: ['messages', 'timeline'] });
 
     // Transition outbound message to 'delivered' in background after 1.5 seconds if not failed and not using real Meta API
     if (isOutboundSender && !isFailed && deliveryResult?.channel !== 'meta_cloud_api') {
@@ -4391,7 +4405,7 @@ app.post('/api/leads/:id/messages', async (req, res) => {
               latestLead.messages[mIdx].status = 'delivered';
             }
             return latestLead;
-          }, { skipRemotePull: true, allowDeferredSync: true });
+          }, { allowDeferredSync: true, patchFields: ['messages'] });
         } catch (err) {
           console.error('Error transitioning message to delivered:', err);
         }

@@ -2097,7 +2097,13 @@ async function initializeDatabase() {
         const snapshot = await runWithTimeout(getDocs(q), 15000);
         if (!snapshot.empty) {
           const localMap = new Map<string, Lead>();
-          localLeads.forEach(l => { if (l && l.id) localMap.set(l.id, l); });
+          const localIndexMap = new Map<string, number>();
+          localLeads.forEach((l, i) => {
+            if (l && l.id) {
+              localMap.set(l.id, l);
+              localIndexMap.set(l.id, i);
+            }
+          });
           let deltaUpdatedCount = 0;
           snapshot.forEach(docSnap => {
             const cloudLead = docSnap.data() as Lead;
@@ -2106,18 +2112,36 @@ async function initializeDatabase() {
             if (!existing) {
               localLeads.push(cloudLead);
               localMap.set(cloudLead.id, cloudLead);
+              localIndexMap.set(cloudLead.id, localLeads.length - 1);
               deltaUpdatedCount++;
             } else {
-              const cloudTime = new Date(cloudLead.updatedAt || 0).getTime();
-              const localTime = new Date(existing.updatedAt || 0).getTime();
-              if (cloudTime > localTime) {
-                Object.assign(existing, cloudLead);
+              const cloudTime = new Date(cloudLead.updatedAt || cloudLead.createdAt || 0).getTime();
+              const localTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+              const merged = cloudTime >= localTime
+                ? mergeLeadProfiles(existing, cloudLead)
+                : mergeLeadProfiles(cloudLead, existing);
+              merged.messages = mergeMessagesList(existing.messages || [], cloudLead.messages || []);
+              merged.timeline = mergeTimelineList(existing.timeline || [], cloudLead.timeline || []);
+              merged.tasks = mergeTasksList(existing.tasks || [], cloudLead.tasks || []);
+              merged.coordinatorHistory = mergeCoordinatorHistory(existing.coordinatorHistory || [], cloudLead.coordinatorHistory || []);
+              merged.stageHistory = mergeStageHistory(existing.stageHistory || [], cloudLead.stageHistory || []);
+              merged.tags = mergeTagsList(existing.tags || [], cloudLead.tags || []);
+              if (existing.autoReplySent || cloudLead.autoReplySent) merged.autoReplySent = true;
+              if (existing.isDeleted || cloudLead.isDeleted) merged.isDeleted = true;
+              if (existing.hasArchivedHistory || cloudLead.hasArchivedHistory) merged.hasArchivedHistory = true;
+              const preserved = enforceStrictLeadPreservation(existing, merged, { source: 'initializeDatabase' });
+              const localIdx = localIndexMap.get(cloudLead.id);
+              if (cloudTime > localTime || preserved.messages.length !== (existing.messages?.length || 0) || preserved.timeline.length !== (existing.timeline?.length || 0)) {
+                if (localIdx !== undefined) {
+                  localLeads[localIdx] = preserved;
+                }
+                localMap.set(cloudLead.id, preserved);
                 deltaUpdatedCount++;
               }
             }
           });
           if (deltaUpdatedCount > 0) {
-            console.log(`[Firestore Client] Startup sync merged ${deltaUpdatedCount} updated leads from cloud.`);
+            console.log(`[Firestore Client] Startup sync safely merged ${deltaUpdatedCount} updated leads from cloud.`);
             localLeads = normalizeLeadsMediaUrls(localLeads);
             dbCache.leads = { data: localLeads, timestamp: Date.now() };
             scheduleLeadsDiskPersistence(localLeads);
@@ -2228,6 +2252,195 @@ export function mergeTasksList(listA: any[], listB: any[]): any[] {
     const timeB = new Date(b.dueDate || b.createdAt || 0).getTime();
     return timeA - timeB;
   });
+}
+
+// Non-destructive coordinator assignment history merger
+export function mergeCoordinatorHistory(listA: any[], listB: any[]): any[] {
+  const map = new Map<string, any>();
+  const addItems = (items: any[]) => {
+    if (!Array.isArray(items)) return;
+    items.forEach(entry => {
+      if (!entry) return;
+      const key = `${entry.candidateId || ''}|${entry.previousCoordinator || ''}|${entry.newCoordinator || ''}|${entry.changedAt || ''}`;
+      if (!map.has(key)) map.set(key, { ...entry });
+    });
+  };
+  addItems(listA);
+  addItems(listB);
+  return Array.from(map.values()).sort((a, b) => new Date(a.changedAt || 0).getTime() - new Date(b.changedAt || 0).getTime());
+}
+
+// Non-destructive pipeline stage history merger
+export function mergeStageHistory(listA: any[], listB: any[]): any[] {
+  const map = new Map<string, any>();
+  const addItems = (items: any[]) => {
+    if (!Array.isArray(items)) return;
+    items.forEach(entry => {
+      if (!entry) return;
+      const key = `${entry.candidateId || ''}|${entry.previousStage || ''}|${entry.newStage || ''}|${entry.changedAt || ''}`;
+      if (!map.has(key)) map.set(key, { ...entry });
+    });
+  };
+  addItems(listA);
+  addItems(listB);
+  return Array.from(map.values()).sort((a, b) => new Date(a.changedAt || 0).getTime() - new Date(b.changedAt || 0).getTime());
+}
+
+// Case-insensitive union merge for tags so no tag is silently dropped
+export function mergeTagsList(listA: string[], listB: string[]): string[] {
+  const map = new Map<string, string>();
+  const addTags = (tags: string[]) => {
+    if (!Array.isArray(tags)) return;
+    tags.forEach(t => {
+      const clean = String(t || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), clean);
+      }
+    });
+  };
+  addTags(listA);
+  addTags(listB);
+  return Array.from(map.values());
+}
+
+// Generate strictly monotonic INQ-XXXX serial numbers from the maximum existing serial (never .length + 1)
+export function getNextIntakeSerialNo(leads?: Lead[], reservedSerials?: Set<string>): string {
+  const sourceLeads: Lead[] = Array.isArray(leads) && leads.length > 0
+    ? leads
+    : (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0
+        ? dbCache.leads.data
+        : safeReadJsonSync<Lead[]>(DATA_FILE, []));
+
+  let maxNum = 1000;
+  const inspectSerial = (raw?: string | null) => {
+    const match = /^INQ-(\d+)$/i.exec(String(raw || '').trim());
+    if (!match) return;
+    const num = Number.parseInt(match[1], 10);
+    if (Number.isFinite(num) && num > maxNum && num < 9999999) {
+      maxNum = num;
+    }
+  };
+
+  for (const lead of sourceLeads) {
+    if (lead && lead.serialNo) inspectSerial(lead.serialNo);
+  }
+  if (reservedSerials) {
+    for (const serial of reservedSerials) {
+      inspectSerial(serial);
+    }
+  }
+
+  const nextSerial = `INQ-${maxNum + 1}`;
+  if (reservedSerials) reservedSerials.add(nextSerial);
+  return nextSerial;
+}
+
+export interface LeadPreservationOptions {
+  allowExplicitUnassign?: boolean;
+  allowExplicitClearFields?: string[];
+  allowExplicitStageReset?: boolean;
+  source?: string;
+}
+
+// IRON RULE: Prevent any stale write, merge, or background job from silently erasing assignments, remarks, stage, serials, docs, or history.
+export function enforceStrictLeadPreservation(
+  previousLead: Lead,
+  nextLead: Lead,
+  options: LeadPreservationOptions = {}
+): Lead {
+  if (!previousLead) return nextLead;
+  const safe: Lead = { ...nextLead };
+  const allowClearSet = new Set((options.allowExplicitClearFields || []).map(f => String(f || '').trim()));
+  const blocked: string[] = [];
+  const src = options.source || 'db';
+
+  // 1. Coordinator assignment cannot revert to unassigned/empty without explicit admin authorization
+  if (hasAssignedCoordinator(previousLead) && !hasAssignedCoordinator(safe) && !options.allowExplicitUnassign) {
+    safe.assignedTo = previousLead.assignedTo;
+    if (!safe.assignDate && previousLead.assignDate) safe.assignDate = previousLead.assignDate;
+    if (!safe.assignedFrom && previousLead.assignedFrom) safe.assignedFrom = previousLead.assignedFrom;
+    blocked.push(`assignedTo(${previousLead.assignedTo})`);
+  }
+
+  // 2. Intake flag is monotonic (never revert true -> false)
+  if (previousLead.intake === true && safe.intake !== true) {
+    safe.intake = true;
+    blocked.push('intake(true)');
+  }
+
+  // 3. Serial number cannot be wiped once issued
+  if (String(previousLead.serialNo || '').trim() !== '' && String(safe.serialNo || '').trim() === '') {
+    safe.serialNo = previousLead.serialNo;
+    blocked.push(`serialNo(${previousLead.serialNo})`);
+  }
+
+  // 4. Advanced pipeline stage cannot silently fall back to 'new'
+  if (previousLead.stage && previousLead.stage !== 'new' && (!safe.stage || safe.stage === 'new') && !options.allowExplicitStageReset) {
+    safe.stage = previousLead.stage;
+    blocked.push(`stage(${previousLead.stage})`);
+  }
+
+  // 5. Remarks, documents, and key profile fields cannot be silently wiped to empty
+  const protectedTextFields: (keyof Lead)[] = [
+    'remarks1', 'remarks2', 'remarks3', 'adminRemarks', 'notes',
+    'passportCopyUrl', 'passportCopyName', 'resumeUrl', 'resumeName',
+    'country', 'position', 'project', 'alternateNo', 'origin',
+    'gender', 'age', 'salaryRange', 'experience', 'qualification',
+    'assignDate', 'assignedFrom', 'docOfficeVisitedAt', 'docInterviewAttendedAt'
+  ];
+
+  for (const field of protectedTextFields) {
+    if (allowClearSet.has(field)) continue;
+    const prevVal = previousLead[field];
+    const nextVal = safe[field];
+    const prevStr = String(prevVal ?? '').trim();
+    const nextStr = String(nextVal ?? '').trim();
+    if (!prevStr || nextStr) continue;
+    if (field === 'adminRemarks' && prevStr.toLowerCase() === 'inbound whatsapp ad enquiry') continue;
+    (safe as any)[field] = prevVal;
+    blocked.push(`${field}(restored)`);
+  }
+
+  // 6. Monotonic flags & URL-backed document flags
+  if (previousLead.autoReplySent && !safe.autoReplySent) safe.autoReplySent = true;
+  if (previousLead.hasArchivedHistory && !safe.hasArchivedHistory) safe.hasArchivedHistory = true;
+  if (previousLead.isDeleted && !safe.isDeleted) safe.isDeleted = true;
+  if (String(safe.passportCopyUrl || '').trim() && !safe.docPassportCopy) safe.docPassportCopy = true;
+  if (String(safe.resumeUrl || '').trim() && !safe.docResume) safe.docResume = true;
+
+  // 7. Collections must NEVER shrink silently
+  safe.messages = mergeMessagesList(previousLead.messages || [], safe.messages || []);
+  safe.timeline = mergeTimelineList(previousLead.timeline || [], safe.timeline || []);
+  safe.tasks = mergeTasksList(previousLead.tasks || [], safe.tasks || []);
+  safe.coordinatorHistory = mergeCoordinatorHistory(previousLead.coordinatorHistory || [], safe.coordinatorHistory || []);
+  safe.stageHistory = mergeStageHistory(previousLead.stageHistory || [], safe.stageHistory || []);
+  safe.tags = mergeTagsList(previousLead.tags || [], safe.tags || []);
+
+  if (hasAssignedCoordinator(safe) && !String(safe.assignDate || '').trim()) {
+    safe.assignDate = previousLead.assignDate || String(safe.createdAt || new Date().toISOString()).split('T')[0];
+  }
+
+  if (blocked.length > 0) {
+    console.warn(`[IRON RULE BLOCKED][${src}] Prevented erasure on lead ${safe.id} (${safe.name || 'Unknown'}): ${blocked.join(', ')}`);
+  }
+
+  return safe;
+}
+
+function hasCriticalLeadFieldChange(prev: Lead, next: Lead): boolean {
+  if (!prev) return true;
+  return (
+    String(prev.assignedTo || '') !== String(next.assignedTo || '') ||
+    String(prev.remarks1 || '') !== String(next.remarks1 || '') ||
+    String(prev.remarks2 || '') !== String(next.remarks2 || '') ||
+    String(prev.remarks3 || '') !== String(next.remarks3 || '') ||
+    String(prev.adminRemarks || '') !== String(next.adminRemarks || '') ||
+    String(prev.notes || '') !== String(next.notes || '') ||
+    String(prev.stage || '') !== String(next.stage || '') ||
+    String(prev.serialNo || '') !== String(next.serialNo || '') ||
+    Boolean(prev.intake) !== Boolean(next.intake) ||
+    Boolean(prev.isDeleted) !== Boolean(next.isDeleted)
+  );
 }
 
 export function normalizePhoneDigitsForMatch(raw?: string | null): string[] {
@@ -2386,8 +2599,11 @@ export function mergeLeadProfiles(olderLead: Lead, newerLead: Lead): Lead {
   const fieldsToValidate: (keyof Lead)[] = [
     'remarks1', 'remarks2', 'remarks3', 'adminRemarks', 'notes',
     'name', 'phone', 'alternateNo', 'email', 'campaign',
-    'assignedTo', 'stage', 'project', 'country', 'position', 'experience', 'qualification',
+    'assignedTo', 'assignDate', 'assignedFrom', 'serialNo',
+    'stage', 'project', 'country', 'position', 'experience', 'qualification',
+    'gender', 'age', 'origin', 'salaryRange',
     'docPassportCopy', 'docResume', 'docOfficeVisited', 'docOthers', 'docInterviewAttended', 'docEcrPassport',
+    'docOfficeVisitedAt', 'docInterviewAttendedAt',
     'passportCopyUrl', 'passportCopyName', 'resumeUrl', 'resumeName'
   ];
   
@@ -2405,14 +2621,23 @@ export function mergeLeadProfiles(olderLead: Lead, newerLead: Lead): Lead {
     }
   });
 
+  // Preserve numeric importance if missing/zero in newer
+  if ((olderLead.importance || 0) > 0 && !(newerLead.importance && newerLead.importance > 0)) {
+    merged.importance = olderLead.importance;
+  }
+
+  // Monotonic boolean protections
+  if (olderLead.intake || newerLead.intake) merged.intake = true;
+  if (olderLead.autoReplySent || newerLead.autoReplySent) merged.autoReplySent = true;
+  if (olderLead.hasArchivedHistory || newerLead.hasArchivedHistory) merged.hasArchivedHistory = true;
+
   // Coordinator Protection: If older lead had an assigned coordinator and newer lead is unassigned or empty, preserve assigned coordinator!
-  if (olderLead.assignedTo && olderLead.assignedTo.trim() !== '' && olderLead.assignedTo.toLowerCase() !== 'unassigned') {
-    if (!newerLead.assignedTo || newerLead.assignedTo.trim() === '' || newerLead.assignedTo.toLowerCase() === 'unassigned') {
-      merged.assignedTo = olderLead.assignedTo;
-      if (olderLead.assignDate && !merged.assignDate) {
-        merged.assignDate = olderLead.assignDate;
-      }
-    }
+  if (hasAssignedCoordinator(olderLead) && !hasAssignedCoordinator(newerLead)) {
+    merged.assignedTo = olderLead.assignedTo;
+    if (olderLead.assignDate && !merged.assignDate) merged.assignDate = olderLead.assignDate;
+    if (olderLead.assignedFrom && !merged.assignedFrom) merged.assignedFrom = olderLead.assignedFrom;
+    if (olderLead.serialNo && !merged.serialNo) merged.serialNo = olderLead.serialNo;
+    if (olderLead.intake) merged.intake = true;
   }
 
   // Stage Protection: If older lead had an advanced pipeline stage and newer lead is default 'new', preserve the advanced pipeline stage!
@@ -2420,8 +2645,11 @@ export function mergeLeadProfiles(olderLead: Lead, newerLead: Lead): Lead {
     merged.stage = olderLead.stage;
   }
 
-  // Tasks Protection: Merge tasks non-destructively so no follow-up task is ever lost
+  // Union-merge tasks, histories, and tags so nothing is ever lost
   merged.tasks = mergeTasksList(olderLead.tasks || [], newerLead.tasks || []);
+  merged.coordinatorHistory = mergeCoordinatorHistory(olderLead.coordinatorHistory || [], newerLead.coordinatorHistory || []);
+  merged.stageHistory = mergeStageHistory(olderLead.stageHistory || [], newerLead.stageHistory || []);
+  merged.tags = mergeTagsList(olderLead.tags || [], newerLead.tags || []);
   if (merged.tasks.some(t => !t.completed)) {
     merged.reminderEnabled = true;
   }
@@ -2470,33 +2698,24 @@ function syncAndMergeLeadsList(
       let chosen: Lead;
       if (localTime >= cloudTime) {
         chosen = mergeLeadProfiles(cloud, local);
-        chosen.messages = mergeMessagesList(cloud.messages || [], local.messages || []);
-        chosen.timeline = mergeTimelineList(cloud.timeline || [], local.timeline || []);
-        chosen.tasks = mergeTasksList(cloud.tasks || [], local.tasks || []);
       } else {
         chosen = mergeLeadProfiles(local, cloud);
-        chosen.messages = mergeMessagesList(local.messages || [], cloud.messages || []);
-        chosen.timeline = mergeTimelineList(local.timeline || [], cloud.timeline || []);
-        chosen.tasks = mergeTasksList(local.tasks || [], cloud.tasks || []);
-        // Safeguard: Never let stale cloud revert local coordinator assignment or advanced stage
-        if (local.assignedTo && local.assignedTo.toLowerCase() !== 'unassigned' && (!cloud.assignedTo || cloud.assignedTo.toLowerCase() === 'unassigned')) {
-          chosen.assignedTo = local.assignedTo;
-          chosen.assignDate = local.assignDate || chosen.assignDate;
-        }
-        if (local.stage && local.stage !== 'new' && (!cloud.stage || cloud.stage === 'new')) {
-          chosen.stage = local.stage;
-        }
       }
+      chosen.messages = mergeMessagesList(local.messages || [], cloud.messages || []);
+      chosen.timeline = mergeTimelineList(local.timeline || [], cloud.timeline || []);
+      chosen.tasks = mergeTasksList(local.tasks || [], cloud.tasks || []);
+      chosen.coordinatorHistory = mergeCoordinatorHistory(local.coordinatorHistory || [], cloud.coordinatorHistory || []);
+      chosen.stageHistory = mergeStageHistory(local.stageHistory || [], cloud.stageHistory || []);
+      chosen.tags = mergeTagsList(local.tags || [], cloud.tags || []);
 
-      // Keep autoReplySent true if either version had it set
-      if (local.autoReplySent || cloud.autoReplySent) {
-        chosen.autoReplySent = true;
-      }
+      // IRON RULE: Never let either stale side erase populated assignments, remarks, stage, intake, serials, or history
+      chosen = enforceStrictLeadPreservation(local, chosen, { source: 'syncAndMergeLeadsList(local)' });
+      chosen = enforceStrictLeadPreservation(cloud, chosen, { source: 'syncAndMergeLeadsList(cloud)' });
 
-      // Keep isDeleted true if either version had it set
-      if (local.isDeleted || cloud.isDeleted) {
-        chosen.isDeleted = true;
-      }
+      // Keep autoReplySent / isDeleted / hasArchivedHistory true if either version had it set
+      if (local.autoReplySent || cloud.autoReplySent) chosen.autoReplySent = true;
+      if (local.isDeleted || cloud.isDeleted) chosen.isDeleted = true;
+      if (local.hasArchivedHistory || cloud.hasArchivedHistory) chosen.hasArchivedHistory = true;
 
       // Only upload back to Firestore if strictly newer locally, explicitly dirty, or meaningful fields differ from cloud
       const meaningfulDiffFromCloud =
@@ -2509,13 +2728,17 @@ function syncAndMergeLeadsList(
         String(chosen.notes || '') !== String(cloud.notes || '') ||
         String(chosen.assignedTo || '') !== String(cloud.assignedTo || '') ||
         String(chosen.stage || '') !== String(cloud.stage || '') ||
+        String(chosen.serialNo || '') !== String(cloud.serialNo || '') ||
+        Boolean(chosen.intake) !== Boolean(cloud.intake) ||
         String(chosen.name || '') !== String(cloud.name || '') ||
         String(chosen.phone || '') !== String(cloud.phone || '') ||
         Boolean(chosen.isDeleted) !== Boolean(cloud.isDeleted) ||
         Boolean(chosen.autoReplySent) !== Boolean(cloud.autoReplySent) ||
         (chosen.messages?.length || 0) !== (cloud.messages?.length || 0) ||
         (chosen.timeline?.length || 0) !== (cloud.timeline?.length || 0) ||
-        (chosen.tasks?.length || 0) !== (cloud.tasks?.length || 0);
+        (chosen.tasks?.length || 0) !== (cloud.tasks?.length || 0) ||
+        (chosen.coordinatorHistory?.length || 0) !== (cloud.coordinatorHistory?.length || 0) ||
+        (chosen.stageHistory?.length || 0) !== (cloud.stageHistory?.length || 0);
 
       if (meaningfulDiffFromCloud) {
         pendingUpload.push(chosen);
@@ -3051,15 +3274,14 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
     if (!prev) return inc;
     const prevTime = new Date(prev.updatedAt || prev.createdAt || 0).getTime();
     const incTime = new Date(inc.updatedAt || inc.createdAt || 0).getTime();
-    if (prevTime > incTime) {
-      // Never let a stale bulk caller revert newer remarks, messages, timeline, stage, or assignment
-      const merged = mergeLeadProfiles(inc, prev);
-      merged.messages = mergeMessagesList(inc.messages || [], prev.messages || []);
-      merged.timeline = mergeTimelineList(inc.timeline || [], prev.timeline || []);
-      merged.tasks = mergeTasksList(inc.tasks || [], prev.tasks || []);
-      return merged;
-    }
-    return inc;
+    const baseMerged = prevTime > incTime ? mergeLeadProfiles(inc, prev) : mergeLeadProfiles(prev, inc);
+    baseMerged.messages = mergeMessagesList(inc.messages || [], prev.messages || []);
+    baseMerged.timeline = mergeTimelineList(inc.timeline || [], prev.timeline || []);
+    baseMerged.tasks = mergeTasksList(inc.tasks || [], prev.tasks || []);
+    baseMerged.coordinatorHistory = mergeCoordinatorHistory(inc.coordinatorHistory || [], prev.coordinatorHistory || []);
+    baseMerged.stageHistory = mergeStageHistory(inc.stageHistory || [], prev.stageHistory || []);
+    baseMerged.tags = mergeTagsList(inc.tags || [], prev.tags || []);
+    return enforceStrictLeadPreservation(prev, baseMerged, { source: 'saveLeadsInternal' });
   });
 
   const syncedList = getSyncedLeadsCached();
@@ -3069,6 +3291,7 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
   });
 
   const changedLeads: Lead[] = [];
+  let hasCriticalChange = false;
   protectedLeads.forEach(l => {
     if (!l || !l.id) return;
     const prev = prevMap.get(l.id);
@@ -3077,6 +3300,7 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
     const prevTs = prev ? String(prev.updatedAt || prev.createdAt || '') : undefined;
     if (prevTs !== curTs || syncedTs !== curTs) {
       changedLeads.push(l);
+      if (!prev || hasCriticalLeadFieldChange(prev, l)) hasCriticalChange = true;
     }
   });
   if (changedLeads.length > 0) {
@@ -3087,8 +3311,9 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
   dbCache.leads = { data: protectedLeads, timestamp: Date.now() };
   incrementDatabaseVersion();
 
-  // Persist asynchronously to disk without stalling event loop
+  // Persist asynchronously to disk (flush immediately if any critical field changed)
   scheduleLeadsDiskPersistence(protectedLeads);
+  if (hasCriticalChange) flushLeadsDiskPersistence();
 
   if (db && changedLeads.length > 0 && changedLeads.length <= 150) {
     try {
@@ -3123,6 +3348,10 @@ async function saveLeadsInternal(leads: Lead[]): Promise<void> {
 export interface UpdateLeadOptions {
   allowDeferredSync?: boolean;
   skipRemotePull?: boolean;
+  allowExplicitUnassign?: boolean;
+  allowExplicitClearFields?: string[];
+  allowExplicitStageReset?: boolean;
+  patchFields?: Array<keyof Lead>;
   auditMeta?: {
     actor?: string;
     sourceView?: string;
@@ -3189,19 +3418,33 @@ export async function updateSingleLead(
       merged.messages = mergeMessagesList(remoteLead.messages || [], baseLead.messages || []);
       merged.timeline = mergeTimelineList(remoteLead.timeline || [], baseLead.timeline || []);
       merged.tasks = mergeTasksList(remoteLead.tasks || [], baseLead.tasks || []);
+      merged.coordinatorHistory = mergeCoordinatorHistory(remoteLead.coordinatorHistory || [], baseLead.coordinatorHistory || []);
+      merged.stageHistory = mergeStageHistory(remoteLead.stageHistory || [], baseLead.stageHistory || []);
+      merged.tags = mergeTagsList(remoteLead.tags || [], baseLead.tags || []);
       if (baseLead.autoReplySent || remoteLead.autoReplySent) merged.autoReplySent = true;
       if (baseLead.isDeleted || remoteLead.isDeleted) merged.isDeleted = true;
       if (baseLead.hasArchivedHistory || remoteLead.hasArchivedHistory) merged.hasArchivedHistory = true;
-      baseLead = merged;
+      baseLead = enforceStrictLeadPreservation(baseLead, merged, { source: 'updateSingleLead(remoteMerge)' });
     }
 
     const prevUpdatedMs = new Date(baseLead.updatedAt || baseLead.createdAt || 0).getTime() || 0;
-    const updatedLead = await updater({ ...baseLead });
+    const rawUpdatedLead = await updater({ ...baseLead });
+    const preservationOpts: LeadPreservationOptions = {
+      allowExplicitUnassign: options.allowExplicitUnassign,
+      allowExplicitClearFields: options.allowExplicitClearFields,
+      allowExplicitStageReset: options.allowExplicitStageReset,
+      source: options.auditMeta?.sourceView || 'updateSingleLead'
+    };
+    let protectedLead = enforceStrictLeadPreservation(baseLead, rawUpdatedLead, preservationOpts);
+    if (remoteLead) {
+      protectedLead = enforceStrictLeadPreservation(remoteLead, protectedLead, preservationOpts);
+    }
     const nextMs = Math.max(Date.now(), prevUpdatedMs + 1);
-    updatedLead.updatedAt = new Date(nextMs).toISOString();
+    protectedLead.updatedAt = new Date(nextMs).toISOString();
 
-    const normalizedPreBudget = normalizeSingleLeadMediaUrls(updatedLead) as Lead;
+    const normalizedPreBudget = normalizeSingleLeadMediaUrls(protectedLead) as Lead;
     const normalized = await enforceLeadDocSizeBudget(normalizedPreBudget);
+    const isCriticalChange = hasCriticalLeadFieldChange(baseLead, normalized);
 
     // 1. Update live in-memory cache immediately so all concurrent reads see this change in < 1ms
     const currentCacheLeads = (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0)
@@ -3216,18 +3459,40 @@ export async function updateSingleLead(
     dbCache.leads = { data: currentCacheLeads, timestamp: Date.now() };
     incrementDatabaseVersion(id);
 
-    // 2. Schedule async debounced disk persistence + mark dirty (no 80MB blocking I/O!)
+    // 2. Schedule async debounced disk persistence + flush immediately on critical edits (assignments/remarks/stage/intake/serial)
     scheduleLeadsDiskPersistence(currentCacheLeads);
+    if (isCriticalChange) flushLeadsDiskPersistence();
     markLeadDirty(id);
 
-    // 3. Commit directly to Firestore
+    // 3. Commit directly to Firestore (use minimal field patch when patchFields is specified so read/message writes cannot clobber assignments/remarks)
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
       const maxAttempts = options.allowDeferredSync ? 1 : 2;
       let lastCloudErr: any = null;
+      let firestorePayload: any;
+      if (options.patchFields && options.patchFields.length > 0) {
+        const partial: Record<string, any> = { updatedAt: normalized.updatedAt };
+        for (const field of options.patchFields) {
+          if (normalized[field] !== undefined) {
+            if (field === 'phone') {
+              partial[field] = String(normalized[field] || '').slice(0, 50);
+            } else if (field === 'name') {
+              partial[field] = String(normalized[field] || 'Unnamed Candidate').slice(0, 200);
+            } else {
+              partial[field] = normalized[field];
+            }
+          }
+        }
+        if (normalized.hasArchivedHistory && !baseLead.hasArchivedHistory) {
+          partial.hasArchivedHistory = true;
+        }
+        firestorePayload = cleanForFirestore(partial);
+      } else {
+        firestorePayload = sanitizeLeadForFirestore(normalized);
+      }
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const docRef = doc(db, 'leads', id);
-          await runWithTimeout(setDoc(docRef, sanitizeLeadForFirestore(normalized), { merge: true }), 15000);
+          await runWithTimeout(setDoc(docRef, firestorePayload, { merge: true }), 15000);
           clearLeadDirty(id);
           lastCloudErr = null;
           cloudSyncEnabled = true;
@@ -3277,7 +3542,13 @@ export async function updateSingleLead(
 export async function updateMultipleLeads(
   matcher: string[] | ((lead: Lead) => boolean),
   mutator: (current: Lead) => Lead | null | undefined,
-  options: { allowDeferredSync?: boolean; auditMeta?: { actor?: string; sourceView?: string } } = {}
+  options: {
+    allowDeferredSync?: boolean;
+    allowExplicitUnassign?: boolean;
+    allowExplicitClearFields?: string[];
+    allowExplicitStageReset?: boolean;
+    auditMeta?: { actor?: string; sourceView?: string };
+  } = {}
 ): Promise<Lead[]> {
   return dbMutex.run(async () => {
     await initializeDatabase();
@@ -3295,6 +3566,7 @@ export async function updateMultipleLeads(
     const modifiedPairs: Array<{ prev: Lead; next: Lead }> = [];
     const modifiedLeads: Lead[] = [];
     const nowBase = Date.now();
+    let hasCriticalChange = false;
 
     for (let i = 0; i < leads.length; i++) {
       const current = leads[i];
@@ -3302,10 +3574,17 @@ export async function updateMultipleLeads(
       const prevSnapshot = { ...current };
       const mutated = mutator({ ...current });
       if (!mutated) continue;
+      const protectedLead = enforceStrictLeadPreservation(prevSnapshot, mutated, {
+        allowExplicitUnassign: options.allowExplicitUnassign,
+        allowExplicitClearFields: options.allowExplicitClearFields,
+        allowExplicitStageReset: options.allowExplicitStageReset,
+        source: options.auditMeta?.sourceView || 'updateMultipleLeads'
+      });
       const prevMs = new Date(current.updatedAt || current.createdAt || 0).getTime() || 0;
-      mutated.updatedAt = new Date(Math.max(nowBase, prevMs + 1)).toISOString();
-      const normalizedPreBudget = normalizeSingleLeadMediaUrls(mutated) as Lead;
+      protectedLead.updatedAt = new Date(Math.max(nowBase, prevMs + 1)).toISOString();
+      const normalizedPreBudget = normalizeSingleLeadMediaUrls(protectedLead) as Lead;
       const normalized = await enforceLeadDocSizeBudget(normalizedPreBudget);
+      if (hasCriticalLeadFieldChange(prevSnapshot, normalized)) hasCriticalChange = true;
       leads[i] = normalized;
       modifiedLeads.push(normalized);
       modifiedPairs.push({ prev: prevSnapshot, next: normalized });
@@ -3322,6 +3601,7 @@ export async function updateMultipleLeads(
       incrementDatabaseVersion();
     }
     scheduleLeadsDiskPersistence(leads);
+    if (hasCriticalChange) flushLeadsDiskPersistence();
 
     if (db && (!options.allowDeferredSync || checkCloudStatus())) {
       try {
@@ -3653,7 +3933,10 @@ export async function addOrMergeInboundLead(
       const prevMs = new Date(existingByPhone.updatedAt || existingByPhone.createdAt || 0).getTime() || 0;
       merged.updatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
 
-      const normalizedPreBudget = normalizeSingleLeadMediaUrls(merged) as Lead;
+      const preservedMerged = enforceStrictLeadPreservation(existingByPhone, merged, {
+        source: options.auditMeta?.sourceView || 'addOrMergeInboundLead'
+      });
+      const normalizedPreBudget = normalizeSingleLeadMediaUrls(preservedMerged) as Lead;
       finalLead = await enforceLeadDocSizeBudget(normalizedPreBudget);
 
       const mIdx = leads.findIndex(l => l.id === finalLead.id);
@@ -9161,7 +9444,7 @@ export async function healCorruptedInternationalPhones(): Promise<{ scanned: num
             }
             return target;
           },
-          { skipRemotePull: true, allowDeferredSync: true }
+          { allowDeferredSync: true, patchFields: ['phone', 'timeline', 'messages'] }
         );
         if (updated && item.oldPhone !== item.newPhone) {
           repairedLeads.push({

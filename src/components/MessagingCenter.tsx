@@ -744,6 +744,7 @@ export default function MessagingCenter({
       !String(currentChatLead.resumeUrl || '').trim()
     ) {
       setSaveErrorMsg('CV/Resume must be uploaded before moving this lead to Strong Opportunity.');
+      setIsSavingLead(false);
       return;
     }
 
