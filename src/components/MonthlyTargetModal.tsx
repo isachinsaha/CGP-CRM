@@ -45,71 +45,85 @@ const WalkingDoodle: React.FC<{ pace: 'slow' | 'normal' | 'fast'; muted?: boolea
   return (
     <span
       aria-hidden="true"
-      className={`pointer-events-none inline-flex h-5 w-6 shrink-0 items-center justify-center ${paceClass}`}
+      className={`pointer-events-none inline-flex h-5 w-7 shrink-0 items-center justify-center ${paceClass}`}
     >
       <svg
-        viewBox="0 0 24 20"
-        className={`h-5 w-6 overflow-visible ${bobClass}`}
+        viewBox="0 0 28 20"
+        className="h-5 w-7 overflow-hidden"
         fill="none"
       >
-        {/* Subtle grounded shadow */}
-        <ellipse cx="12" cy="18.3" rx="4.4" ry="0.85" fill={strokeColor} opacity="0.2" />
-
-        {/* Back arm swinging behind */}
-        <path
-          d="M12 7.7L9.8 10L8.8 11.5"
-          stroke={strokeColor}
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          opacity="0.58"
-          className="target-limb-arm-b"
-        />
-
-        {/* Back leg pushing off left */}
-        <path
-          d="M12 12L10.3 14.8L9 17.5"
-          stroke={strokeColor}
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          opacity="0.6"
-          className="target-limb-leg-b"
-        />
-
-        {/* Upright straight torso */}
+        {/* Flat scrolling ground dashes moving left under feet = unmistakable forward motion to the right */}
         <line
-          x1="12"
-          y1="6.7"
-          x2="12"
-          y2="12"
+          x1="2"
+          y1="18.3"
+          x2="26"
+          y2="18.3"
           stroke={strokeColor}
-          strokeWidth="2.3"
+          strokeWidth="1.2"
           strokeLinecap="round"
+          strokeDasharray="3 4"
+          opacity={muted ? '0.25' : '0.45'}
+          className="target-ground-scroll"
         />
 
-        {/* Head aligned straight above torso */}
-        <circle cx="12.2" cy="3.8" r="2.2" fill={strokeColor} />
+        {/* Grounded walker (only body settles subtly; ground stays flat) */}
+        <g className={bobClass}>
+          {/* Back arm (opposite phase) */}
+          <path
+            d="M14 7.8L14.2 10.6L15.4 11.4"
+            stroke={strokeColor}
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            opacity="0.55"
+            className="target-stride-arm-b"
+          />
 
-        {/* Front leg stepping clearly forward to the right */}
-        <path
-          d="M12 12L14 14.7L15 17.5"
-          stroke={strokeColor}
-          strokeWidth="2.05"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="target-limb-leg-a"
-        />
+          {/* Back leg with forward-pointing right foot (half-cycle offset) */}
+          <path
+            d="M14 11.9L14 17.4L15.5 17.4"
+            stroke={strokeColor}
+            strokeWidth="1.85"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            opacity="0.58"
+            className="target-stride-leg-b"
+          />
 
-        {/* Front arm swinging forward to the right */}
-        <path
-          d="M12 7.7L14.2 9.7L15.6 9.1"
-          stroke={strokeColor}
-          strokeWidth="1.85"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="target-limb-arm-a"
-        />
+          {/* Upright straight torso */}
+          <line
+            x1="14"
+            y1="6.7"
+            x2="14"
+            y2="12"
+            stroke={strokeColor}
+            strokeWidth="2.25"
+            strokeLinecap="round"
+          />
+
+          {/* Head aligned straight above torso */}
+          <circle cx="14.2" cy="3.8" r="2.15" fill={strokeColor} />
+
+          {/* Front leg with forward-pointing right foot */}
+          <path
+            d="M14 11.9L14 17.4L15.5 17.4"
+            stroke={strokeColor}
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="target-stride-leg-a"
+          />
+
+          {/* Front arm */}
+          <path
+            d="M14 7.8L14.2 10.6L15.4 11.4"
+            stroke={strokeColor}
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="target-stride-arm-a"
+          />
+        </g>
       </svg>
     </span>
   );

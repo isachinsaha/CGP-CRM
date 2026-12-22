@@ -260,28 +260,25 @@ html.dark body, .dark body {
 
 /* Monthly Target Progress Bar Doodles */
 @keyframes target-walk-bob {
-  0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-1.5px); }
+  0%, 50%, 100% { transform: translateY(0px); }
+  25%, 75% { transform: translateY(-0.45px); }
 }
 
-@keyframes target-leg-front {
-  0%, 100% { transform: rotate(-16deg); }
-  50% { transform: rotate(22deg); }
+@keyframes target-stride-leg {
+  0% { transform: rotate(-24deg); }
+  50% { transform: rotate(24deg); }
+  100% { transform: rotate(-24deg); }
 }
 
-@keyframes target-leg-back {
-  0%, 100% { transform: rotate(22deg); }
-  50% { transform: rotate(-16deg); }
+@keyframes target-stride-arm {
+  0% { transform: rotate(22deg); }
+  50% { transform: rotate(-22deg); }
+  100% { transform: rotate(22deg); }
 }
 
-@keyframes target-arm-front {
-  0%, 100% { transform: rotate(18deg); }
-  50% { transform: rotate(-18deg); }
-}
-
-@keyframes target-arm-back {
-  0%, 100% { transform: rotate(-18deg); }
-  50% { transform: rotate(18deg); }
+@keyframes target-ground-scroll {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: 7; }
 }
 
 @keyframes target-face-pop {
@@ -325,52 +322,72 @@ html.dark body, .dark body {
 }
 
 .target-walker-bob {
-  animation: target-walk-bob 0.55s ease-in-out infinite;
-  transform-origin: center;
+  animation: target-walk-bob 0.95s ease-in-out infinite;
+  transform-origin: 14px 12px;
 }
 
 .target-walker-bob-fast {
-  animation: target-walk-bob 0.38s ease-in-out infinite;
-  transform-origin: center;
+  animation: target-walk-bob 0.72s ease-in-out infinite;
+  transform-origin: 14px 12px;
 }
 
 .target-walker-bob-slow {
-  animation: target-walk-bob 1.1s ease-in-out infinite;
-  transform-origin: center;
+  animation: target-walk-bob 1.35s ease-in-out infinite;
+  transform-origin: 14px 12px;
 }
 
-.target-limb-leg-a {
-  transform-origin: 12px 12px;
-  animation: target-leg-front 0.55s ease-in-out infinite;
+.target-stride-leg-a {
+  transform-origin: 14px 11.9px;
+  animation: target-stride-leg 0.95s ease-in-out infinite;
 }
 
-.target-limb-leg-b {
-  transform-origin: 12px 12px;
-  animation: target-leg-back 0.55s ease-in-out infinite;
+.target-stride-leg-b {
+  transform-origin: 14px 11.9px;
+  animation: target-stride-leg 0.95s ease-in-out -0.475s infinite;
 }
 
-.target-limb-arm-a {
-  transform-origin: 12px 7.7px;
-  animation: target-arm-front 0.55s ease-in-out infinite;
+.target-stride-arm-a {
+  transform-origin: 14px 7.8px;
+  animation: target-stride-arm 0.95s ease-in-out infinite;
 }
 
-.target-limb-arm-b {
-  transform-origin: 12px 7.7px;
-  animation: target-arm-back 0.55s ease-in-out infinite;
+.target-stride-arm-b {
+  transform-origin: 14px 7.8px;
+  animation: target-stride-arm 0.95s ease-in-out -0.475s infinite;
 }
 
-.target-walker-fast .target-limb-leg-a,
-.target-walker-fast .target-limb-leg-b,
-.target-walker-fast .target-limb-arm-a,
-.target-walker-fast .target-limb-arm-b {
-  animation-duration: 0.38s;
+.target-ground-scroll {
+  animation: target-ground-scroll 0.55s linear infinite;
 }
 
-.target-walker-slow .target-limb-leg-a,
-.target-walker-slow .target-limb-leg-b,
-.target-walker-slow .target-limb-arm-a,
-.target-walker-slow .target-limb-arm-b {
-  animation-duration: 1.1s;
+.target-walker-fast .target-stride-leg-a,
+.target-walker-fast .target-stride-arm-a {
+  animation-duration: 0.72s;
+}
+
+.target-walker-fast .target-stride-leg-b,
+.target-walker-fast .target-stride-arm-b {
+  animation-duration: 0.72s;
+  animation-delay: -0.36s;
+}
+
+.target-walker-fast .target-ground-scroll {
+  animation-duration: 0.42s;
+}
+
+.target-walker-slow .target-stride-leg-a,
+.target-walker-slow .target-stride-arm-a {
+  animation-duration: 1.35s;
+}
+
+.target-walker-slow .target-stride-leg-b,
+.target-walker-slow .target-stride-arm-b {
+  animation-duration: 1.35s;
+  animation-delay: -0.675s;
+}
+
+.target-walker-slow .target-ground-scroll {
+  animation-duration: 0.9s;
 }
 
 .target-happy-pop {
@@ -411,10 +428,11 @@ html.dark body, .dark body {
   .target-walker-bob,
   .target-walker-bob-fast,
   .target-walker-bob-slow,
-  .target-limb-leg-a,
-  .target-limb-leg-b,
-  .target-limb-arm-a,
-  .target-limb-arm-b,
+  .target-stride-leg-a,
+  .target-stride-leg-b,
+  .target-stride-arm-a,
+  .target-stride-arm-b,
+  .target-ground-scroll,
   .target-happy-pop,
   .target-confetti-lu,
   .target-confetti-l,
