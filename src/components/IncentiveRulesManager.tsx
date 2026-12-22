@@ -88,7 +88,8 @@ export default function IncentiveRulesManager({
         const coordsData: Coordinator[] = await coordsRes.json();
         const excludedFromRace = new Set([
           'admin', 'test', 'safety-status', 'nishant', 'sachinsaha', 'sachin',
-          'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen'
+          'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen',
+          'ramesh', 'rameshsir', 'ramesh sir'
         ]);
         const activeAgents = (Array.isArray(coordsData) ? coordsData : []).filter(
           c => {

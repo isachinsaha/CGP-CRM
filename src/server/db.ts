@@ -7049,7 +7049,8 @@ function getDefaultRevenueTargetSettings(): RevenueTargetSettings {
     },
     excludedCoordinators: [
       'admin', 'test', 'safety-status', 'nishant', 'sachinsaha', 'sachin',
-      'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen'
+      'anjali', 'anjalim', 'monika', 'monica', 'rinzing', 'sangita', 'sangeeta', 'dechen',
+      'ramesh', 'rameshsir'
     ],
     eligibleEnrollmentFromDate: '2026-12-01',
     eligibleCandidateExceptions: ['CGP-2775', 'SADEN-TAMANG-30-11-2026'],
@@ -7346,6 +7347,8 @@ export async function getRevenueTargetSummary(
       'sangita',
       'sangeeta',
       'dechen',
+      'ramesh',
+      'rameshsir',
       ...(settings.excludedCoordinators || [])
     ].map(x => normalizeCoordUsername(x))
   );

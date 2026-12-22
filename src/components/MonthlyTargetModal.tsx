@@ -209,7 +209,13 @@ export const MonthlyTargetModal: React.FC<MonthlyTargetModalProps> = ({
       const cleanId = String(m.id || '').trim().toLowerCase();
       const cleanName = String(m.name || '').trim().toLowerCase();
       const roleUpper = String(m.role || '').trim().toUpperCase();
-      return cleanId !== 'bishwo' && !cleanName.includes('bishwo') && roleUpper !== 'BDM';
+      return (
+        cleanId !== 'bishwo' &&
+        !cleanName.includes('bishwo') &&
+        roleUpper !== 'BDM' &&
+        cleanId !== 'ramesh' &&
+        !cleanName.includes('ramesh')
+      );
     });
   }, [members]);
 

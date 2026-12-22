@@ -263,8 +263,9 @@ export default function App() {
       (targetPopupData?.coordinators || [])
         .filter((c) => {
           const norm = c.username.trim().toLowerCase();
+          const disp = String(c.displayName || '').trim().toLowerCase();
           const roleUpper = String(c.role || '').trim().toUpperCase();
-          return norm !== 'bishwo' && roleUpper !== 'BDM';
+          return norm !== 'bishwo' && roleUpper !== 'BDM' && norm !== 'ramesh' && !disp.includes('ramesh');
         })
         .map((c) => ({
           id: c.username,
@@ -320,8 +321,9 @@ export default function App() {
           if (cancelled || !data || !Array.isArray(data.coordinators) || data.coordinators.length === 0) return;
           const popupCoords = data.coordinators.filter((c) => {
             const norm = normalizeCoordUser(c.username);
+            const disp = String(c.displayName || '').trim().toLowerCase();
             const roleUpper = String(c.role || '').trim().toUpperCase();
-            return norm !== 'bishwo' && roleUpper !== 'BDM';
+            return norm !== 'bishwo' && roleUpper !== 'BDM' && norm !== 'ramesh' && !disp.includes('ramesh');
           });
           if (popupCoords.length === 0) return;
 
