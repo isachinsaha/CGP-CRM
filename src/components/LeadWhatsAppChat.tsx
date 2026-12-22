@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { formatPhoneForWhatsApp, replaceTemplatePlaceholders, resolveTemplateVariable } from '../server/whatsapp.ts';
+import { POLITE_REPLY_TEMPLATES, fillPoliteTemplate } from '../utils.ts';
 import MediaLibrary from './MediaLibrary.tsx';
 
 interface LeadWhatsAppChatProps {
@@ -39,6 +40,7 @@ export default function LeadWhatsAppChat({
   const [sending, setSending] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [showQuickReplies, setShowQuickReplies] = useState(false);
+  const [showPoliteTemplates, setShowPoliteTemplates] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>(() => cachedTemplates || []);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
@@ -2025,6 +2027,7 @@ export default function LeadWhatsAppChat({
                   onClick={() => {
                     setShowTemplates(!showTemplates);
                     setShowQuickReplies(false);
+                    setShowPoliteTemplates(false);
                   }}
                   className={`text-[10.5px] font-bold px-3 py-1.5 rounded-full uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer border ${
                     showTemplates
@@ -2041,6 +2044,7 @@ export default function LeadWhatsAppChat({
                   onClick={() => {
                     setShowQuickReplies(!showQuickReplies);
                     setShowTemplates(false);
+                    setShowPoliteTemplates(false);
                   }}
                   className={`text-[10.5px] font-bold px-3 py-1.5 rounded-full uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer border ${
                     showQuickReplies
@@ -2051,12 +2055,70 @@ export default function LeadWhatsAppChat({
                   <Zap className="h-3 w-3 fill-current" />
                   <span>Quick Replies ({templates.filter(t => t.type === 'quick_reply').length})</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPoliteTemplates(!showPoliteTemplates);
+                    setShowTemplates(false);
+                    setShowQuickReplies(false);
+                  }}
+                  className={`text-[10.5px] font-bold px-3 py-1.5 rounded-full uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer border ${
+                    showPoliteTemplates
+                      ? 'bg-indigo-600 text-white border-transparent shadow-3xs'
+                      : 'bg-white dark:bg-[#2a3942] text-indigo-700 dark:text-indigo-300 border-indigo-500/30 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/20'
+                  }`}
+                  title="Insert polite holding or re-engagement follow-up (auto-fills candidate name, role, country)"
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>Follow-Up ({POLITE_REPLY_TEMPLATES.length})</span>
+                </button>
               </div>
 
               <div className="text-[9.5px] text-[#667781] dark:text-[#8696a0] font-mono font-bold uppercase select-none">
                 <span>Enter to Send</span>
               </div>
             </div>
+
+            {/* Smart Polite Hold / Re-engagement Follow-Up Templates */}
+            {showPoliteTemplates && !lead.isBlocked && (
+              <div className="px-2 py-2.5 bg-slate-900/90 border border-indigo-500/30 rounded-xl space-y-2 text-left">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-indigo-300">
+                    One-Click Follow-Ups — Click to insert into draft
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowPoliteTemplates(false)}
+                    className="p-0.5 text-slate-400 hover:text-white rounded cursor-pointer"
+                    title="Close"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {POLITE_REPLY_TEMPLATES.map((tpl) => {
+                    const preview = fillPoliteTemplate(tpl.body, lead);
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => {
+                          setInputText(preview);
+                          setShowPoliteTemplates(false);
+                          textareaRef.current?.focus();
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-indigo-600/30 border border-slate-700 hover:border-indigo-400/60 text-left transition cursor-pointer"
+                        title={preview}
+                      >
+                        <div className="text-[11px] font-bold text-slate-100 leading-tight">{tpl.label}</div>
+                        <div className="text-[9.5px] text-slate-400 leading-tight">{tpl.shortDesc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Popover Emoji Picker */}
             {showEmojiPicker && (

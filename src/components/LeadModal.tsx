@@ -798,6 +798,17 @@ export default function LeadModal({
       }
     }
 
+    // Strict rule: Moving a lead into Strong Opportunity requires an uploaded CV/Resume file
+    const effectiveResumeUrl = String(formFields.resumeUrl ?? lead.resumeUrl ?? '').trim();
+    if (
+      formFields.stage === 'strong_opportunity' &&
+      lead.stage !== 'strong_opportunity' &&
+      !effectiveResumeUrl
+    ) {
+      setSaveError("CV/Resume must be uploaded before moving this lead to Strong Opportunity.");
+      return;
+    }
+
     setSavingForm(true);
     setSaveSuccess(false);
     setSaveError(null);
@@ -1284,7 +1295,11 @@ export default function LeadModal({
               >
                 <option value="new" className="font-extrabold bg-white dark:bg-slate-900 text-slate-100 dark:text-slate-100">1. NEW INBOUND</option>
                 <option value="in_discussion" className="font-extrabold bg-white dark:bg-slate-900 text-amber-600">2. IN DISCUSSION</option>
-                <option value="strong_opportunity" className="font-extrabold bg-white dark:bg-slate-900 text-sky-600">3. STRONG OPPORTUNITY</option>
+                <option value="strong_opportunity" className="font-extrabold bg-white dark:bg-slate-900 text-sky-600">
+                  {lead.stage !== 'strong_opportunity' && !String(formFields.resumeUrl ?? lead.resumeUrl ?? '').trim()
+                    ? '3. STRONG OPPORTUNITY (CV Required)'
+                    : '3. STRONG OPPORTUNITY'}
+                </option>
                 <option value="office_visited" className="font-extrabold bg-white dark:bg-slate-900 text-purple-600">4. OFFICE VISITED / INTERVIEW</option>
                 <option value="won" className="font-extrabold bg-white dark:bg-slate-900 text-emerald-600">5. WON ✅</option>
                 <option value="cold_leads" className="font-extrabold bg-white dark:bg-slate-900 text-blue-600">6. COLD LEADS</option>

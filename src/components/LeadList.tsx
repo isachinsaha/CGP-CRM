@@ -1025,6 +1025,16 @@ export default function LeadList({
 
   // Inline updater directly communicates with the Express backend API
   const handleInlineUpdate = async (id: string, fields: Partial<Lead>, origLead?: Lead) => {
+    if (
+      fields.stage === 'strong_opportunity' &&
+      origLead &&
+      origLead.stage !== 'strong_opportunity' &&
+      !String(origLead.resumeUrl || '').trim()
+    ) {
+      setInlineError(`CV/Resume must be uploaded before moving ${origLead.name || 'this lead'} to Strong Opportunity.`);
+      setInlineRevMap(prev => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+      return;
+    }
     setSavingId(id);
     setInlineError(null);
     const payload: any = { ...fields };

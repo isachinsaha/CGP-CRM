@@ -47,6 +47,8 @@ import { DuplicateManagerModal } from './components/DuplicateManagerModal.tsx';
 import { AiSentinelModal } from './components/AiSentinelModal.tsx';
 import { FloatingAiAssistant } from './components/FloatingAiAssistant.tsx';
 import MonthlyTargetModal, { TeamMemberTarget } from './components/MonthlyTargetModal.tsx';
+import NeedsReplyModal from './components/NeedsReplyModal.tsx';
+import { getLeadPendingReplyInfo, isCoordinatorMatch, isLeadUnassigned } from './utils.ts';
 
 // Import local assets
 
@@ -257,6 +259,9 @@ export default function App() {
     totalTarget: number;
   } | null>(null);
   const [isTargetPopupOpen, setIsTargetPopupOpen] = useState(false);
+  const [isNeedsReplyOpen, setIsNeedsReplyOpen] = useState(false);
+  const [pendingChatLeadId, setPendingChatLeadId] = useState<string | null>(null);
+  const hasAutoShownNeedsReplyRef = useRef<string | null>(null);
 
   const monthlyTargetMembers: TeamMemberTarget[] = useMemo(
     () =>
@@ -361,6 +366,53 @@ export default function App() {
     };
   }, [currentUser?.username]);
 
+  const needsReplySummary = useMemo(() => {
+    const nowMs = Date.now();
+    let total = 0;
+    let overdue = 0;
+    let unassigned = 0;
+    for (const l of leads) {
+      if (!l || l.isDeleted || l.isBlocked) continue;
+      if (userRole !== 'admin' && !isCoordinatorMatch(l.assignedTo, currentAgentId, coordinatorsList)) {
+        continue;
+      }
+      const sla = getLeadPendingReplyInfo(l, nowMs);
+      if (!sla.isPending) continue;
+      total += 1;
+      if (sla.severity === 'overdue') overdue += 1;
+      if (isLeadUnassigned(l.assignedTo)) unassigned += 1;
+    }
+    return { total, overdue, unassigned };
+  }, [leads, userRole, currentAgentId, coordinatorsList]);
+
+  // Show the Daily Needs Reply checklist once per login session once leads are loaded
+  // and the Monthly Target popup is not currently covering the screen.
+  useEffect(() => {
+    if (!currentUser?.username) {
+      hasAutoShownNeedsReplyRef.current = null;
+      setIsNeedsReplyOpen(false);
+      return;
+    }
+    const sessionKey = `${currentUser.username}:${userRole}`;
+    if (hasAutoShownNeedsReplyRef.current === sessionKey) return;
+    if (leads.length === 0) return;
+    if (isTargetPopupOpen) return;
+
+    const shouldPrompt =
+      userRole === 'admin'
+        ? needsReplySummary.overdue > 0 || needsReplySummary.unassigned > 0
+        : needsReplySummary.total > 0;
+
+    if (!shouldPrompt) return;
+
+    const timer = setTimeout(() => {
+      if (hasAutoShownNeedsReplyRef.current === sessionKey) return;
+      hasAutoShownNeedsReplyRef.current = sessionKey;
+      setIsNeedsReplyOpen(true);
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [currentUser?.username, userRole, leads.length, isTargetPopupOpen, needsReplySummary.overdue, needsReplySummary.unassigned, needsReplySummary.total]);
+
   // Listen for Escape and Click Outside to close open dropdowns/modals
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -373,6 +425,7 @@ export default function App() {
         setIsIncentiveRulesOpen(false);
         setIsAdminMenuOpen(false);
         setIsTargetPopupOpen(false);
+        setIsNeedsReplyOpen(false);
       }
     };
     const handleClickOutside = (e: MouseEvent) => {
@@ -1092,10 +1145,21 @@ export default function App() {
 
   // Update lead stage pipeline state with instant optimistic update
   const handleUpdateStage = async (id: string, stage: LeadStage) => {
-    // 1. Instantly update UI state optimistically so stage change is instantaneous and never reverts
     const prevLead = leads.find(l => l.id === id);
     const prevStage = prevLead?.stage;
     const prevStageChangedAt = prevLead?.stageChangedAt;
+
+    // Strict rule: CV/Resume must be uploaded before moving a lead into Strong Opportunity
+    if (
+      stage === 'strong_opportunity' &&
+      prevStage !== 'strong_opportunity' &&
+      !String(prevLead?.resumeUrl || '').trim()
+    ) {
+      setActionError(`CV/Resume must be uploaded before moving ${prevLead?.name || 'this lead'} to Strong Opportunity.`);
+      return;
+    }
+
+    // 1. Instantly update UI state optimistically so stage change is instantaneous and never reverts
     const nowIso = new Date().toISOString();
     setLeads(prev => prev.map(l => l.id === id ? { ...l, stage, stageChangedAt: prevStage !== stage ? nowIso : l.stageChangedAt } : l));
     if (selectedLead && selectedLead.id === id) {
@@ -1386,6 +1450,34 @@ export default function App() {
 
               {/* Right Profile Actions & Utilities */}
               <div className="flex items-center gap-2 shrink-0">
+                {/* Daily Needs Reply SLA Launcher Badge */}
+                <button
+                  type="button"
+                  onClick={() => setIsNeedsReplyOpen(true)}
+                  className={`text-xs font-black px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 cursor-pointer transition-all shadow-2xs ${
+                    needsReplySummary.overdue > 0
+                      ? 'bg-rose-600/90 hover:bg-rose-500 text-white border-rose-400/80'
+                      : needsReplySummary.total > 0
+                        ? 'bg-amber-600/80 hover:bg-amber-500 text-white border-amber-400/70'
+                        : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                  title={
+                    needsReplySummary.overdue > 0
+                      ? `${needsReplySummary.overdue} overdue (>24h) replies waiting — click to review`
+                      : `${needsReplySummary.total} pending candidate replies`
+                  }
+                >
+                  <Clock className={`h-3.5 w-3.5 shrink-0 ${needsReplySummary.overdue > 0 ? 'animate-pulse' : ''}`} />
+                  <span className="hidden md:inline uppercase text-[10px] font-mono tracking-wider">
+                    Replies
+                  </span>
+                  <span className={`text-[10.5px] font-mono px-1.5 py-0.2 rounded-full ${
+                    needsReplySummary.total > 0 ? 'bg-black/25 text-white' : 'bg-slate-700/40 text-slate-300'
+                  }`}>
+                    {needsReplySummary.total}
+                  </span>
+                </button>
+
                 {/* AI Inbound Parser button */}
                 <button
                   onClick={() => setApiMode(prev => prev === 'live' ? 'simulation' : 'live')}
@@ -1785,6 +1877,8 @@ export default function App() {
                   onLeadUpdated={handleSingleLeadUpdated}
                   onLeadDeleted={handlePermanentLeadDeleted}
                   isRefreshing={isRefreshing}
+                  initialLeadId={pendingChatLeadId}
+                  onClearInitialLeadId={() => setPendingChatLeadId(null)}
                 />
               </div>
             )}
@@ -2484,6 +2578,26 @@ export default function App() {
           setIsTargetPopupOpen(false);
           setActiveTab('wallet');
         }}
+      />
+
+      {/* Daily Needs Reply SLA Checklist Modal */}
+      <NeedsReplyModal
+        isOpen={isNeedsReplyOpen}
+        onClose={() => setIsNeedsReplyOpen(false)}
+        leads={leads}
+        coordinators={coordinatorsList}
+        userRole={userRole}
+        currentAgentId={currentAgentId}
+        onReplyNow={(leadId) => {
+          setPendingChatLeadId(leadId);
+          setIsNeedsReplyOpen(false);
+          setActiveTab('messages');
+        }}
+        onOpenLead={(lead) => {
+          setSelectedLead(lead);
+          setIsNeedsReplyOpen(false);
+        }}
+        onDataUpdated={() => pullCrmData(true, false)}
       />
 
     </div>

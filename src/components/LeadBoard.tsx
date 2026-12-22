@@ -9,9 +9,10 @@ import {
   X,
   Search,
   Zap,
-  Snowflake
+  Snowflake,
+  Clock
 } from 'lucide-react';
-import { getCountryFlagUrl, getEffectiveIntake, isCoordinatorMatch } from '../utils';
+import { getCountryFlagUrl, getEffectiveIntake, isCoordinatorMatch, getLeadPendingReplyInfo } from '../utils';
 import { MultiSearchableSelect } from './MultiSearchableSelect.tsx';
 import { LeadCard } from './LeadCard.tsx';
 
@@ -60,6 +61,7 @@ export default function LeadBoard({
   const [boardPositionFilter, setBoardPositionFilter] = useState<string[]>([]);
   const [boardGenderFilter, setBoardGenderFilter] = useState<string[]>([]);
   const [boardTagFilter, setBoardTagFilter] = useState<string[]>([]);
+  const [needsReplyOnly, setNeedsReplyOnly] = useState<boolean>(false);
 
   // Reset stage filters when stage is switched
   React.useEffect(() => {
@@ -67,6 +69,7 @@ export default function LeadBoard({
     setBoardPositionFilter([]);
     setBoardGenderFilter([]);
     setBoardTagFilter([]);
+    setNeedsReplyOnly(false);
   }, [selectedStage]);
 
   // Memoized options list for searchable coordinator select
@@ -314,15 +317,18 @@ export default function LeadBoard({
     return filtered;
   }, [leads, searchQuery, userRole, currentAgentId, coordinatorFilter, pipelineDateFilter, filterStartDate, filterEndDate, remarksFilter, coordinators]);
 
-  // Helper to sort leads such that candidates with unread messages (replies) come first
+  // Helper to sort leads such that pending replies appear first, OLDEST wait at top so nothing stays buried
   const sortLeadsByUnreadAndDate = (leadsList: Lead[]) => {
     return [...leadsList].sort((a, b) => {
-      const unreadA = (a.messages || []).filter(m => m && m.sender === 'lead' && m.status !== 'read').length;
-      const unreadB = (b.messages || []).filter(m => m && m.sender === 'lead' && m.status !== 'read').length;
-      
-      if (unreadA > 0 && unreadB === 0) return -1;
-      if (unreadA === 0 && unreadB > 0) return 1;
-      
+      const slaA = getLeadPendingReplyInfo(a);
+      const slaB = getLeadPendingReplyInfo(b);
+
+      if (slaA.isPending && !slaB.isPending) return -1;
+      if (!slaA.isPending && slaB.isPending) return 1;
+      if (slaA.isPending && slaB.isPending) {
+        return slaB.waitMs - slaA.waitMs; // Longest wait first
+      }
+
       const timeA = new Date(a.updatedAt || a.createdAt || 0).getTime();
       const timeB = new Date(b.updatedAt || b.createdAt || 0).getTime();
       return timeB - timeA;
@@ -544,12 +550,30 @@ export default function LeadBoard({
         }
       }
 
+      // Needs Reply filter
+      if (needsReplyOnly && !getLeadPendingReplyInfo(l).isPending) {
+        return false;
+      }
+
       return true;
     });
 
-    // Prioritize candidates with unread replies, then sort by date desc
+    // Prioritize candidates with pending replies (oldest wait first), then sort by date desc
     return sortLeadsByUnreadAndDate(filtered);
-  }, [stageLeads, boardCountryFilter, boardPositionFilter, boardGenderFilter, boardTagFilter]);
+  }, [stageLeads, boardCountryFilter, boardPositionFilter, boardGenderFilter, boardTagFilter, needsReplyOnly]);
+
+  const stagePendingCounts = React.useMemo(() => {
+    let total = 0;
+    let overdue = 0;
+    for (const l of stageLeads) {
+      const info = getLeadPendingReplyInfo(l);
+      if (info.isPending) {
+        total += 1;
+        if (info.severity === 'overdue') overdue += 1;
+      }
+    }
+    return { total, overdue };
+  }, [stageLeads]);
 
   const hasTopFilters =
     coordinatorFilter.length > 0 ||
@@ -708,10 +732,7 @@ export default function LeadBoard({
                   if (col.id === 'cold_leads') return l.stage === 'cold_leads' || l.stage === 'rotations';
                   return l.stage === col.id;
                 });
-                const colUnreadCount = colLeads.reduce((acc, lead) => {
-                  const leadUnread = (lead.messages || []).filter(m => m && m.sender === 'lead' && m.status !== 'read').length;
-                  return acc + leadUnread;
-                }, 0);
+                const colUnreadCount = colLeads.filter(lead => getLeadPendingReplyInfo(lead).isPending).length;
                 const isSelected = selectedStage === col.id || 
                   (selectedStage === 'negotiating' && col.id === 'in_discussion') ||
                   (selectedStage === 'proposal' && col.id === 'office_visited') ||
@@ -1012,6 +1033,30 @@ export default function LeadBoard({
 
                     {/* Inline Premium Multi-Select Filters next to title in a responsive grid */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 xl:flex xl:flex-row gap-2 2xl:gap-2.5 w-full xl:w-auto items-center">
+                      {/* Quick Needs Reply Filter Chip */}
+                      <button
+                        type="button"
+                        onClick={() => setNeedsReplyOnly(prev => !prev)}
+                        className={`col-span-2 sm:col-span-1 px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
+                          needsReplyOnly
+                            ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
+                            : stagePendingCounts.overdue > 0
+                              ? 'bg-rose-950/60 hover:bg-rose-900/70 text-rose-200 border-rose-500/60'
+                              : stagePendingCounts.total > 0
+                                ? 'bg-amber-950/60 hover:bg-amber-900/60 text-amber-200 border-amber-500/50'
+                                : 'bg-slate-900 hover:bg-slate-800 text-slate-400 border-slate-700'
+                        }`}
+                        title="Show only candidates waiting for a reply (sorted oldest-first)"
+                      >
+                        <Clock className="h-3.5 w-3.5 shrink-0" />
+                        <span>Needs Reply</span>
+                        <span className={`text-[10.5px] font-mono px-1.5 py-0.2 rounded-full ${
+                          needsReplyOnly ? 'bg-black/25 text-white' : stagePendingCounts.overdue > 0 ? 'bg-rose-500/30 text-rose-100' : 'bg-slate-800 text-slate-300'
+                        }`}>
+                          {stagePendingCounts.total}
+                        </span>
+                      </button>
+
                       {/* Country Filter */}
                       <div className="w-full xl:w-auto">
                         <MultiSearchableSelect
@@ -1078,7 +1123,7 @@ export default function LeadBoard({
                       </div>
 
                       {/* Reset Filters button if any are active */}
-                      {(boardCountryFilter.length > 0 || boardPositionFilter.length > 0 || boardGenderFilter.length > 0 || boardTagFilter.length > 0) && (
+                      {(boardCountryFilter.length > 0 || boardPositionFilter.length > 0 || boardGenderFilter.length > 0 || boardTagFilter.length > 0 || needsReplyOnly) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1086,6 +1131,7 @@ export default function LeadBoard({
                             setBoardPositionFilter([]);
                             setBoardGenderFilter([]);
                             setBoardTagFilter([]);
+                            setNeedsReplyOnly(false);
                           }}
                           className="col-span-2 sm:col-span-4 xl:col-span-1 px-3 py-1.5 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white text-xs font-black rounded-xl transition cursor-pointer border border-slate-700 w-full xl:w-auto"
                         >

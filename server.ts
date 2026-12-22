@@ -103,7 +103,16 @@ import {
 } from './src/server/db.ts';
 import type { Lead, Message, LeadStage, FitScore, Coordinator, Job, ImportantUpdate, Wallet, WalletTransaction, IncentiveRule, WhatsAppTemplate, WhatsAppAutoReplySettings, MediaItem, AppNotification } from './src/types.ts';
 import type { FullDatabaseBackup } from './src/server/db.ts';
-import { isDefaultExperience, getEffectiveExperience, getEffectiveIntake, isCoordinatorMatch } from './src/utils.ts';
+import {
+  isDefaultExperience,
+  getEffectiveExperience,
+  getEffectiveIntake,
+  isCoordinatorMatch,
+  getLeadPendingReplyInfo,
+  computeCoordinatorResponseStats,
+  isLeadUnassigned,
+  normalizeCoordinatorUsername
+} from './src/utils.ts';
 import { DEFAULT_WHATSAPP_TEMPLATES, sendWhatsAppMessage, replaceTemplatePlaceholders, formatPhoneForWhatsApp, formatE164Phone, fetchMetaWhatsAppTemplates } from './src/server/whatsapp.ts';
 import { generateCandidateCvPdf, autoGenerateAndPersistCandidateCv } from './src/server/cvGenerator.ts';
 import { computeSentinelOverview, applyAiAssistantFix, askAiCopilot, getLeadSpecificAiSuggestions } from './src/server/aiSentinel.ts';
@@ -1784,6 +1793,255 @@ app.post('/api/leads/bulk-assign', async (req, res) => {
   }
 });
 
+// ============================================================
+// SLA PENDING-REPLY TRACKING & ESCALATION ENDPOINTS
+// ============================================================
+
+app.get('/api/sla-pending-replies', async (req, res) => {
+  try {
+    const isAdmin = await checkIsAdmin(req);
+    const rawAgentId = String(req.headers['x-agent-id'] || '').trim();
+    const nowMs = Date.now();
+
+    const [allLeads, coordinators] = await Promise.all([
+      getLeads(),
+      getCoordinators()
+    ]);
+
+    const activeLeads = allLeads.filter((l) => l && !l.isDeleted && !l.isBlocked);
+    const scopedLeads = isAdmin
+      ? activeLeads
+      : activeLeads.filter((l) => isCoordinatorMatch(l.assignedTo, rawAgentId, coordinators));
+
+    const pendingItems = scopedLeads
+      .map((lead) => {
+        const sla = getLeadPendingReplyInfo(lead, nowMs);
+        if (!sla.isPending) return null;
+        const msgs = (lead.messages || []).filter(
+          (m) => m && m.text && !m.text.includes('Lead enrolled manually in CGP system database')
+        );
+        const latestLeadMsg = [...msgs].reverse().find((m) => m.sender === 'lead');
+        return {
+          id: lead.id,
+          name: lead.name || 'Candidate',
+          phone: lead.phone || '',
+          stage: lead.stage,
+          country: lead.country || '',
+          position: lead.position || '',
+          assignedTo: isLeadUnassigned(lead.assignedTo) ? 'Unassigned' : String(lead.assignedTo),
+          isUnassigned: isLeadUnassigned(lead.assignedTo),
+          lastMessageSnippet: latestLeadMsg?.text ? String(latestLeadMsg.text).slice(0, 120) : '',
+          unreadCount: sla.unreadCount,
+          oldestPendingTimestamp: sla.oldestPendingTimestamp,
+          waitMs: sla.waitMs,
+          waitLabel: sla.waitLabel,
+          severity: sla.severity
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) => b.waitMs - a.waitMs); // Oldest-first (longest wait at top)
+
+    const overdue24hCount = pendingItems.filter((i) => i.severity === 'overdue').length;
+    const warningCount = pendingItems.filter((i) => i.severity === 'warning').length;
+    const freshCount = pendingItems.filter((i) => i.severity === 'fresh').length;
+    const unassignedPendingCount = pendingItems.filter((i) => i.isUnassigned).length;
+
+    const coordinatorStats = computeCoordinatorResponseStats(
+      isAdmin ? activeLeads : scopedLeads,
+      coordinators,
+      nowMs
+    );
+
+    res.json({
+      generatedAt: new Date(nowMs).toISOString(),
+      scope: isAdmin ? 'admin' : 'agent',
+      summary: {
+        totalPending: pendingItems.length,
+        overdue24hCount,
+        warningCount,
+        freshCount,
+        unassignedPendingCount
+      },
+      pendingLeads: pendingItems,
+      coordinatorStats
+    });
+  } catch (err: any) {
+    console.error('[SLA] Error computing pending replies:', err);
+    res.status(500).json({ error: err.message || 'Failed to compute pending replies' });
+  }
+});
+
+app.post('/api/sla/reassign-overdue', async (req, res) => {
+  try {
+    if (!(await checkIsAdmin(req))) {
+      res.status(403).json({ error: 'Forbidden: Only administrators can reassign overdue or unassigned leads.' });
+      return;
+    }
+
+    const mode = String(req.body?.mode || 'single').trim();
+    const leadId = typeof req.body?.leadId === 'string' ? req.body.leadId.trim() : '';
+    const requestedTarget = typeof req.body?.targetCoordinator === 'string' ? req.body.targetCoordinator.trim() : '';
+
+    const [allLeads, coordinators] = await Promise.all([
+      getLeads(),
+      getCoordinators()
+    ]);
+
+    const activeAgents = coordinators.filter((c) => {
+      if (!c || c.role === 'admin') return false;
+      const uname = normalizeCoordinatorUsername(c.username || c.displayName, coordinators);
+      return Boolean(uname && uname !== 'ramesh' && uname !== 'rameshsir' && uname !== 'bishwo' && uname !== 'test');
+    });
+
+    const resolveValidTarget = (raw: string): string | null => {
+      if (!raw || raw.toLowerCase() === 'unassigned' || raw.toLowerCase() === 'all') return null;
+      const norm = normalizeCoordinatorUsername(raw, coordinators);
+      const found = activeAgents.find(
+        (c) => normalizeCoordinatorUsername(c.username || c.displayName, coordinators) === norm
+      );
+      return found ? (found.username || found.displayName) : null;
+    };
+
+    const rawAgentId = String(req.headers['x-agent-id'] || 'System').trim();
+    const actor = rawAgentId && rawAgentId.toLowerCase() !== 'unassigned'
+      ? `Admin (${rawAgentId.toUpperCase()})`
+      : 'Administrator';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const todayDate = nowIso.split('T')[0];
+
+    let leadIdsToUpdate: string[] = [];
+    const targetMap = new Map<string, string>();
+
+    if (mode === 'single') {
+      if (!leadId) {
+        res.status(400).json({ error: 'leadId is required for single reassignment.' });
+        return;
+      }
+      const validTarget = resolveValidTarget(requestedTarget);
+      if (!validTarget) {
+        res.status(400).json({ error: 'Please select a valid active coordinator.' });
+        return;
+      }
+      const exists = allLeads.find((l) => l.id === leadId && !l.isDeleted);
+      if (!exists) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+      leadIdsToUpdate = [leadId];
+      targetMap.set(leadId, validTarget);
+    } else if (mode === 'unassigned_round_robin') {
+      if (activeAgents.length === 0) {
+        res.status(400).json({ error: 'No active coordinators available for round-robin assignment.' });
+        return;
+      }
+      const unassignedPending = allLeads
+        .filter((l) => !l.isDeleted && !l.isBlocked && isLeadUnassigned(l.assignedTo))
+        .filter((l) => getLeadPendingReplyInfo(l, nowMs).isPending);
+
+      if (unassignedPending.length === 0) {
+        res.json({ success: true, updatedCount: 0, message: 'No unassigned pending replies to assign.' });
+        return;
+      }
+
+      leadIdsToUpdate = unassignedPending.map((l) => l.id);
+      unassignedPending.forEach((l, idx) => {
+        const chosen = activeAgents[idx % activeAgents.length];
+        targetMap.set(l.id, chosen.username || chosen.displayName);
+      });
+    } else if (mode === 'overdue_from_coordinator') {
+      const sourceCoord = String(req.body?.sourceCoordinator || '').trim();
+      const validTarget = resolveValidTarget(requestedTarget);
+      if (!sourceCoord) {
+        res.status(400).json({ error: 'sourceCoordinator is required.' });
+        return;
+      }
+      const overdueLeads = allLeads
+        .filter((l) => !l.isDeleted && !l.isBlocked)
+        .filter((l) =>
+          sourceCoord.toLowerCase() === 'unassigned'
+            ? isLeadUnassigned(l.assignedTo)
+            : isCoordinatorMatch(l.assignedTo, sourceCoord, coordinators)
+        )
+        .filter((l) => getLeadPendingReplyInfo(l, nowMs).severity === 'overdue');
+
+      if (overdueLeads.length === 0) {
+        res.json({ success: true, updatedCount: 0, message: 'No overdue (>24h) replies found for this queue.' });
+        return;
+      }
+
+      const pool = validTarget
+        ? [validTarget]
+        : activeAgents
+            .filter((c) => normalizeCoordinatorUsername(c.username || c.displayName, coordinators) !== normalizeCoordinatorUsername(sourceCoord, coordinators))
+            .map((c) => c.username || c.displayName);
+
+      if (pool.length === 0) {
+        res.status(400).json({ error: 'No eligible target coordinators available.' });
+        return;
+      }
+
+      leadIdsToUpdate = overdueLeads.map((l) => l.id);
+      overdueLeads.forEach((l, idx) => {
+        targetMap.set(l.id, pool[idx % pool.length]);
+      });
+    } else {
+      res.status(400).json({ error: 'Invalid reassignment mode.' });
+      return;
+    }
+
+    let intakeSequence = allLeads.filter((l) => l.intake && l.serialNo).length;
+    const modifiedLeads = await updateMultipleLeads(
+      leadIdsToUpdate,
+      (lead) => {
+        const nextCoord = targetMap.get(lead.id);
+        if (!nextCoord) return null;
+        const prevCoordinator = lead.assignedTo || 'Unassigned';
+        if (prevCoordinator.toLowerCase() === nextCoord.toLowerCase()) return null;
+
+        if (!Array.isArray(lead.timeline)) lead.timeline = [];
+        if (!Array.isArray(lead.coordinatorHistory)) lead.coordinatorHistory = [];
+
+        lead.timeline.push({
+          id: `tl_${Date.now()}_${Math.random().toString(36).substr(2, 5)}_sla_reassign`,
+          type: 'assignment',
+          text: `SLA Escalation: Reassigned from "${prevCoordinator}" to "${nextCoord}" due to pending reply`,
+          actor,
+          timestamp: nowIso
+        });
+
+        lead.coordinatorHistory.push({
+          candidateId: lead.id,
+          previousCoordinator: prevCoordinator.toLowerCase(),
+          newCoordinator: nextCoord.toLowerCase(),
+          changedBy: actor,
+          changedAt: nowIso
+        });
+
+        lead.assignedTo = nextCoord;
+        lead.assignDate = todayDate;
+        lead.intake = true;
+        if (!lead.serialNo) {
+          intakeSequence++;
+          lead.serialNo = `INQ-${1000 + intakeSequence}`;
+        }
+        return lead;
+      },
+      { auditMeta: { actor, sourceView: 'sla_reassign' } }
+    );
+
+    res.json({
+      success: true,
+      updatedCount: modifiedLeads.length,
+      message: `Reassigned ${modifiedLeads.length} pending lead(s).`
+    });
+  } catch (err: any) {
+    console.error('[SLA Reassign] Error:', err);
+    res.status(500).json({ error: err.message || 'Failed to reassign pending leads' });
+  }
+});
+
+
 
 // POST Merge Duplicate Leads (Admin power, atomic soft-delete so duplicates never resurrect from Firestore)
 app.post('/api/leads/merge', async (req, res) => {
@@ -2586,6 +2844,18 @@ app.put('/api/leads/:id', async (req, res) => {
       }
     }
     const isNewResumeUploaded = !!(resumeUrl && resumeUrl.trim() !== '' && resumeUrl !== snapshotLead.resumeUrl);
+
+    // Strict pipeline rule: Moving a lead INTO Strong Opportunity requires an uploaded CV/Resume file
+    const effectiveResumeUrl = resumeUrl !== undefined
+      ? String(resumeUrl || '').trim()
+      : String(snapshotLead.resumeUrl || '').trim();
+    const isMovingIntoStrongOpportunity = stage === 'strong_opportunity' && snapshotLead.stage !== 'strong_opportunity';
+    if (isMovingIntoStrongOpportunity && !effectiveResumeUrl) {
+      res.status(400).json({
+        error: 'CV/Resume must be uploaded before moving this lead to Strong Opportunity.'
+      });
+      return;
+    }
 
     let nextDocOfficeVisitedAt = snapshotLead.docOfficeVisitedAt;
     let shouldUpdateOfficeVisitedAt = false;

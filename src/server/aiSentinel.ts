@@ -1058,15 +1058,31 @@ export async function applyAiAssistantFix(params: {
       };
     }
 
-    targetIds = allLeads
-      .filter((l) => canTouchLead(l) && requestedSet.has(l.id) && normalizeStageKey(l.stage) === 'in_discussion')
-      .map((l) => l.id);
+    const eligibleForStrong = allLeads.filter(
+      (l) => canTouchLead(l) && requestedSet.has(l.id) && normalizeStageKey(l.stage) === 'in_discussion'
+    );
+    const withUploadedCv = eligibleForStrong.filter((l) => Boolean(String(l.resumeUrl || '').trim()));
+    const skippedMissingCv = eligibleForStrong.length - withUploadedCv.length;
+    targetIds = withUploadedCv.map((l) => l.id);
+
+    if (targetIds.length === 0) {
+      const overview = await computeSentinelOverview({ userRole, agentId });
+      return {
+        success: false,
+        fixedCount: 0,
+        message: skippedMissingCv > 0
+          ? `Cannot promote ${skippedMissingCv} candidate(s) to Strong Opportunity because CV/Resume is not uploaded yet.`
+          : 'No eligible candidates found to promote to Strong Opportunity.',
+        overview
+      };
+    }
 
     const modified = await updateMultipleLeads(
       targetIds,
       (lead) => {
         const prevStage = normalizeStageKey(lead.stage);
         if (prevStage === 'strong_opportunity') return null;
+        if (!String(lead.resumeUrl || '').trim()) return null;
         lead.stage = 'strong_opportunity';
         lead.stageChangedAt = nowIso;
         if (!Array.isArray(lead.stageHistory)) lead.stageHistory = [];
@@ -1097,7 +1113,9 @@ export async function applyAiAssistantFix(params: {
     return {
       success: true,
       fixedCount: modified.length,
-      message: `Promoted ${modified.length} verified candidate(s) to Strong Opportunity.`,
+      message: skippedMissingCv > 0
+        ? `Promoted ${modified.length} candidate(s) with uploaded CV to Strong Opportunity (skipped ${skippedMissingCv} missing CV/Resume).`
+        : `Promoted ${modified.length} verified candidate(s) to Strong Opportunity.`,
       overview
     };
   }

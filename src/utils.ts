@@ -501,6 +501,338 @@ export function isCoordinatorMatch(
   return false;
 }
 
+// ============================================================
+// PENDING-REPLY SLA TRACKING & COORDINATOR RESPONSE STATS
+// ============================================================
 
+export type SlaSeverity = 'fresh' | 'warning' | 'overdue';
 
+export interface PendingReplyInfo {
+  isPending: boolean;
+  unreadCount: number;
+  oldestPendingTimestamp: string | null;
+  waitMs: number;
+  waitLabel: string;
+  severity: SlaSeverity;
+}
 
+export interface CoordinatorResponseStat {
+  username: string;
+  displayName: string;
+  pendingCount: number;
+  overdue24hCount: number;
+  warningCount: number;
+  freshCount: number;
+  oldestWaitMs: number;
+  oldestWaitLabel: string;
+  avgReplyMinutes: number | null;
+  avgReplyLabel: string;
+  replySampleCount: number;
+  slaStatus: 'fast' | 'watch' | 'overdue';
+}
+
+export interface PoliteReplyTemplate {
+  id: string;
+  label: string;
+  shortDesc: string;
+  body: string;
+}
+
+const SYSTEM_ENROLLMENT_MARKER = 'Lead enrolled manually in CGP system database';
+
+export const SLA_WARNING_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const SLA_OVERDUE_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function parseSafeTimestamp(value?: string | null): number {
+  if (!value) return 0;
+  const ms = new Date(value).getTime();
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+export function formatWaitDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return 'now';
+  const totalMinutes = Math.floor(ms / 60000);
+  if (totalMinutes < 1) return '<1m';
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return minutes > 0 && totalHours < 10 ? `${totalHours}h ${minutes}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+export function getSlaSeverity(waitMs: number): SlaSeverity {
+  if (waitMs >= SLA_OVERDUE_MS) return 'overdue';
+  if (waitMs >= SLA_WARNING_MS) return 'warning';
+  return 'fresh';
+}
+
+export function isLeadUnassigned(assignedTo?: string | null): boolean {
+  const clean = String(assignedTo || '').trim().toLowerCase();
+  return !clean || clean === 'unassigned' || clean === 'all';
+}
+
+/**
+ * Single source of truth for whether a lead is waiting on a team reply and how long
+ * they have been waiting. Measures from the OLDEST unanswered candidate message
+ * after the last team/agent message (so a follow-up "hello?" ping cannot reset a 3-day wait).
+ */
+export function getLeadPendingReplyInfo(
+  lead: import('./types').Lead,
+  nowMs: number = Date.now()
+): PendingReplyInfo {
+  const empty: PendingReplyInfo = {
+    isPending: false,
+    unreadCount: 0,
+    oldestPendingTimestamp: null,
+    waitMs: 0,
+    waitLabel: '',
+    severity: 'fresh'
+  };
+
+  if (!lead || lead.isBlocked || lead.isDeleted) return empty;
+  const msgs = (lead.messages || []).filter(
+    (m) => m && m.text && !m.text.includes(SYSTEM_ENROLLMENT_MARKER)
+  );
+  if (msgs.length === 0) return empty;
+
+  const sortedMsgs = [...msgs].sort(
+    (a, b) => parseSafeTimestamp(a.timestamp) - parseSafeTimestamp(b.timestamp)
+  );
+
+  // Find index of the latest outgoing message from our team
+  let lastAgentIdx = -1;
+  for (let i = sortedMsgs.length - 1; i >= 0; i--) {
+    if (sortedMsgs[i].sender !== 'lead') {
+      lastAgentIdx = i;
+      break;
+    }
+  }
+
+  const trailingLeadMsgs = sortedMsgs
+    .slice(lastAgentIdx + 1)
+    .filter((m) => m.sender === 'lead');
+
+  const unreadLeadMsgs = sortedMsgs.filter(
+    (m) => m.sender === 'lead' && m.status !== 'read'
+  );
+
+  const isPending = trailingLeadMsgs.length > 0 || unreadLeadMsgs.length > 0;
+  if (!isPending) return empty;
+
+  // Prefer oldest trailing unanswered candidate message; fall back to oldest unread lead message
+  const candidatePool = trailingLeadMsgs.length > 0 ? trailingLeadMsgs : unreadLeadMsgs;
+  let oldestTs = '';
+  let oldestMs = 0;
+  for (const m of candidatePool) {
+    const ms = parseSafeTimestamp(m.timestamp);
+    if (ms > 0 && (oldestMs === 0 || ms < oldestMs)) {
+      oldestMs = ms;
+      oldestTs = m.timestamp || '';
+    }
+  }
+
+  const fallbackMs = parseSafeTimestamp(lead.updatedAt || lead.createdAt);
+  const effectiveOldestMs = oldestMs || fallbackMs;
+  const waitMs = effectiveOldestMs > 0 ? Math.max(0, nowMs - effectiveOldestMs) : 0;
+
+  return {
+    isPending: true,
+    unreadCount: unreadLeadMsgs.length || trailingLeadMsgs.length,
+    oldestPendingTimestamp: oldestTs || (effectiveOldestMs ? new Date(effectiveOldestMs).toISOString() : null),
+    waitMs,
+    waitLabel: formatWaitDuration(waitMs),
+    severity: getSlaSeverity(waitMs)
+  };
+}
+
+/**
+ * Computes real coordinator response performance across active CRM leads:
+ * - Unread / pending waiting threads
+ * - Overdue (>24h) count
+ * - Average response time derived from genuine candidate -> agent message timestamp pairs
+ */
+export function computeCoordinatorResponseStats(
+  leads: import('./types').Lead[],
+  coordinators: import('./types').Coordinator[] = [],
+  nowMs: number = Date.now()
+): CoordinatorResponseStat[] {
+  type Accum = {
+    username: string;
+    displayName: string;
+    pendingCount: number;
+    overdue24hCount: number;
+    warningCount: number;
+    freshCount: number;
+    oldestWaitMs: number;
+    replyDurationsMin: number[];
+  };
+
+  const buckets = new Map<string, Accum>();
+
+  const ensureBucket = (key: string, displayName: string): Accum => {
+    const existing = buckets.get(key);
+    if (existing) return existing;
+    const acc: Accum = {
+      username: key,
+      displayName,
+      pendingCount: 0,
+      overdue24hCount: 0,
+      warningCount: 0,
+      freshCount: 0,
+      oldestWaitMs: 0,
+      replyDurationsMin: []
+    };
+    buckets.set(key, acc);
+    return acc;
+  };
+
+  // Seed active agent coordinators (excluding deleted/disabled/admin)
+  coordinators.forEach((c) => {
+    if (!c || c.role === 'admin') return;
+    const uname = normalizeCoordinatorUsername(c.username || c.displayName, coordinators);
+    if (!uname) return;
+    ensureBucket(uname, c.displayName || c.username);
+  });
+
+  // Always include unassigned bucket if any unassigned pending threads exist
+  const maxSaneReplyMinutes = 14 * 24 * 60; // Cap outliers >14d
+
+  for (const lead of leads) {
+    if (!lead || lead.isDeleted || lead.isBlocked) continue;
+    const unassigned = isLeadUnassigned(lead.assignedTo);
+    const key = unassigned
+      ? 'unassigned'
+      : normalizeCoordinatorUsername(lead.assignedTo, coordinators);
+    if (!key || key === 'admin' || key === 'masteradmin' || key === 'master admin') continue;
+
+    const matchedCoord = coordinators.find(
+      (c) => normalizeCoordinatorUsername(c.username || c.displayName, coordinators) === key
+    );
+    if (matchedCoord?.role === 'admin') continue;
+    const displayName = unassigned
+      ? 'Unassigned'
+      : matchedCoord?.displayName || String(lead.assignedTo || key);
+
+    const acc = ensureBucket(key, displayName);
+    const info = getLeadPendingReplyInfo(lead, nowMs);
+    if (info.isPending) {
+      acc.pendingCount += 1;
+      if (info.severity === 'overdue') acc.overdue24hCount += 1;
+      else if (info.severity === 'warning') acc.warningCount += 1;
+      else acc.freshCount += 1;
+      if (info.waitMs > acc.oldestWaitMs) acc.oldestWaitMs = info.waitMs;
+    }
+
+    // Derive genuine candidate -> team reply times from message history
+    const msgs = (lead.messages || [])
+      .filter((m) => m && m.text && !m.text.includes(SYSTEM_ENROLLMENT_MARKER))
+      .sort((a, b) => parseSafeTimestamp(a.timestamp) - parseSafeTimestamp(b.timestamp));
+
+    let waitingLeadMsgMs = 0;
+    for (const m of msgs) {
+      const ts = parseSafeTimestamp(m.timestamp);
+      if (!ts) continue;
+      if (m.sender === 'lead') {
+        if (waitingLeadMsgMs === 0) waitingLeadMsgMs = ts;
+      } else if (waitingLeadMsgMs > 0) {
+        const diffMin = (ts - waitingLeadMsgMs) / 60000;
+        if (diffMin >= 0 && diffMin <= maxSaneReplyMinutes) {
+          acc.replyDurationsMin.push(diffMin);
+        }
+        waitingLeadMsgMs = 0;
+      }
+    }
+  }
+
+  const results: CoordinatorResponseStat[] = [];
+  buckets.forEach((acc) => {
+    // Only show Unassigned row when there is actually something waiting
+    if (acc.username === 'unassigned' && acc.pendingCount === 0) return;
+
+    const replySampleCount = acc.replyDurationsMin.length;
+    const avgReplyMinutes =
+      replySampleCount > 0
+        ? Math.round(acc.replyDurationsMin.reduce((s, v) => s + v, 0) / replySampleCount)
+        : null;
+
+    let slaStatus: 'fast' | 'watch' | 'overdue' = 'fast';
+    if (acc.overdue24hCount > 0 || (avgReplyMinutes !== null && avgReplyMinutes > 24 * 60)) {
+      slaStatus = 'overdue';
+    } else if (acc.warningCount > 0 || (avgReplyMinutes !== null && avgReplyMinutes > 120)) {
+      slaStatus = 'watch';
+    }
+
+    results.push({
+      username: acc.username,
+      displayName: acc.displayName,
+      pendingCount: acc.pendingCount,
+      overdue24hCount: acc.overdue24hCount,
+      warningCount: acc.warningCount,
+      freshCount: acc.freshCount,
+      oldestWaitMs: acc.oldestWaitMs,
+      oldestWaitLabel: acc.oldestWaitMs > 0 ? formatWaitDuration(acc.oldestWaitMs) : '—',
+      avgReplyMinutes,
+      avgReplyLabel: avgReplyMinutes !== null ? formatWaitDuration(avgReplyMinutes * 60000) : '—',
+      replySampleCount,
+      slaStatus
+    });
+  });
+
+  // Sort: Unassigned with overdue first, then most overdue, then most pending
+  return results.sort((a, b) => {
+    if (b.overdue24hCount !== a.overdue24hCount) return b.overdue24hCount - a.overdue24hCount;
+    if (b.pendingCount !== a.pendingCount) return b.pendingCount - a.pendingCount;
+    return b.oldestWaitMs - a.oldestWaitMs;
+  });
+}
+
+export const POLITE_REPLY_TEMPLATES: PoliteReplyTemplate[] = [
+  {
+    id: 'polite_hold',
+    label: 'Polite Hold',
+    shortDesc: 'Profile under review',
+    body: 'Hi {name}, thank you for your message! Our team is currently reviewing your profile for the {role} opening in {country}. I will get back to you shortly with the exact update. Appreciate your patience!'
+  },
+  {
+    id: 'gentle_followup',
+    label: 'Gentle Check-In (24h+)',
+    shortDesc: 'Sorry for the wait',
+    body: 'Hello {name}, apologies for the delayed reply! We are still actively shortlisting for {role} in {country}. Are you still interested and available to proceed? Please reply here so we can move forward.'
+  },
+  {
+    id: 'request_cv',
+    label: 'Request Updated CV',
+    shortDesc: 'Move toward Strong Opportunity',
+    body: 'Hi {name}, to shortlist your profile for the {role} opportunity in {country}, please share your latest updated CV/Resume (PDF or clear photo) right here. Once received, we can immediately push your application forward!'
+  },
+  {
+    id: 'office_visit',
+    label: 'Interview / Visit',
+    shortDesc: 'Confirm office slot',
+    body: 'Hi {name}, regarding your {role} application for {country}, we would love to schedule a quick call or office visit to finalize your details. Please let us know what day and time works best for you.'
+  },
+  {
+    id: 'reengage_stalled',
+    label: 'Re-Engage Stalled',
+    shortDesc: 'Reconnect warm lead',
+    body: 'Hello {name}, just checking back in! We have fresh requirements coming in for {role} in {country}. If you are still looking for an overseas opportunity, just reply YES and I will share the latest details with you.'
+  }
+];
+
+export function fillPoliteTemplate(
+  templateBody: string,
+  lead: { name?: string | null; position?: string | null; country?: string | null }
+): string {
+  const firstName = String(lead.name || 'there').trim().split(/\s+/)[0] || 'there';
+  const cleanName = firstName.charAt(0).toUpperCase() + firstName.slice(1).toLowerCase();
+  const role = String(lead.position || '').trim() || 'your preferred role';
+  const country = String(lead.country || '').trim() || 'abroad';
+  return templateBody
+    .replace(/\{name\}/g, cleanName)
+    .replace(/\{role\}/g, role)
+    .replace(/\{country\}/g, country);
+}

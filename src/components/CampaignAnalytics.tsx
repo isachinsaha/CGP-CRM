@@ -5,9 +5,9 @@ import {
   BarChart3, TrendingUp, Target, Percent, Sparkles, 
   UserCheck, Inbox, Calendar, Users, Award, ShieldAlert, Clock, MapPin, CheckCircle,
   CheckSquare, CheckSquare2, Square, AlertCircle, ListTodo, User, PieChart as PieIcon, AreaChart as AreaIcon,
-  ExternalLink
+  ExternalLink, ArrowRightLeft
 } from 'lucide-react';
-import { formatCandidateName, isCoordinatorMatch } from '../utils';
+import { formatCandidateName, isCoordinatorMatch, computeCoordinatorResponseStats, normalizeCoordinatorUsername } from '../utils';
 import {
   ResponsiveContainer,
   PieChart,
@@ -1999,6 +1999,179 @@ export default function CampaignAnalytics({
                   </div>
                 </div>
               </div>
+
+              {/* Coordinator Response Scoreboard (Live SLA Health & Response Speed) */}
+              {(() => {
+                const scoreboardRows = computeCoordinatorResponseStats(leads || [], coordinators || []);
+                const filteredScoreboard =
+                  userRole === 'admin'
+                    ? scoreboardRows
+                    : scoreboardRows.filter((r) => isCoordinatorMatch(r.username, currentAgentId, coordinators));
+                const activeAssignees = (coordinators || []).filter((c) => {
+                  if (!c || c.role === 'admin') return false;
+                  const norm = normalizeCoordinatorUsername(c.username || c.displayName, coordinators);
+                  return Boolean(norm && norm !== 'ramesh' && norm !== 'rameshsir' && norm !== 'bishwo' && norm !== 'test');
+                });
+                const handleReassignQueue = async (sourceCoord: string, targetCoord: string) => {
+                  const isUnassigned = sourceCoord.toLowerCase() === 'unassigned';
+                  const body = isUnassigned && !targetCoord
+                    ? { mode: 'unassigned_round_robin' }
+                    : { mode: 'overdue_from_coordinator', sourceCoordinator: sourceCoord, targetCoordinator: targetCoord || undefined };
+                  try {
+                    const res = await fetch('/api/sla/reassign-overdue', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'x-user-role': userRole || 'agent',
+                        'x-agent-id': currentAgentId || 'admin'
+                      },
+                      body: JSON.stringify(body)
+                    });
+                    if (res.ok) {
+                      onRefreshData?.();
+                    }
+                  } catch {
+                    // ignore transient network error
+                  }
+                };
+                const totalPendingAll = filteredScoreboard.reduce((s, r) => s + r.pendingCount, 0);
+                const totalOverdueAll = filteredScoreboard.reduce((s, r) => s + r.overdue24hCount, 0);
+
+                return (
+                  <div className="bg-slate-950/40 rounded-xl border border-slate-800 p-4 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h5 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
+                          <Clock className="h-4 w-4 text-rose-400" />
+                          Coordinator Response Scoreboard
+                        </h5>
+                        <p className="text-[10px] text-slate-400">
+                          Live waiting replies, &gt;24h overdue queues, and genuine average reply times measured from candidate messages.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 text-[10.5px] font-mono">
+                        <span className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 font-bold">
+                          Waiting: <span className="text-white">{totalPendingAll}</span>
+                        </span>
+                        <span className={`px-2 py-1 rounded-lg border font-bold ${
+                          totalOverdueAll > 0
+                            ? 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                            : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                        }`}>
+                          Overdue &gt;24h: {totalOverdueAll}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-[10px] font-bold text-slate-400 uppercase tracking-wider font-mono">
+                            <th className="pb-2.5">Coordinator</th>
+                            <th className="pb-2.5 text-center">Waiting</th>
+                            <th className="pb-2.5 text-center">Overdue &gt;24h</th>
+                            <th className="pb-2.5 text-center">Oldest Wait</th>
+                            <th className="pb-2.5 text-center">Avg Reply Time</th>
+                            <th className="pb-2.5 text-center">SLA Health</th>
+                            {userRole === 'admin' && <th className="pb-2.5 text-right">Escalation</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-850/60">
+                          {filteredScoreboard.length === 0 ? (
+                            <tr>
+                              <td colSpan={userRole === 'admin' ? 7 : 6} className="py-6 text-center text-xs text-slate-500">
+                                No coordinator response data available yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredScoreboard.map((row) => (
+                              <tr key={row.username} className="text-xs hover:bg-slate-900/30 transition-colors">
+                                <td className="py-2.5 font-bold text-slate-200 flex items-center gap-2">
+                                  <span className={`w-1.5 h-1.5 rounded-full ${
+                                    row.slaStatus === 'overdue'
+                                      ? 'bg-rose-400'
+                                      : row.slaStatus === 'watch'
+                                        ? 'bg-amber-400'
+                                        : 'bg-emerald-400'
+                                  }`} />
+                                  <span>{row.displayName}</span>
+                                </td>
+                                <td className="py-2.5 text-center font-mono font-bold text-slate-200">
+                                  {row.pendingCount}
+                                </td>
+                                <td className={`py-2.5 text-center font-mono font-black ${
+                                  row.overdue24hCount > 0 ? 'text-rose-400' : 'text-emerald-400'
+                                }`}>
+                                  {row.overdue24hCount}
+                                </td>
+                                <td className="py-2.5 text-center font-mono text-slate-300">
+                                  {row.oldestWaitLabel}
+                                </td>
+                                <td className="py-2.5 text-center font-mono text-slate-300" title={row.replySampleCount > 0 ? `Calculated from ${row.replySampleCount} real replies` : 'No reply samples yet'}>
+                                  {row.avgReplyLabel}
+                                </td>
+                                <td className="py-2.5 text-center">
+                                  <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                                    row.slaStatus === 'overdue'
+                                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                      : row.slaStatus === 'watch'
+                                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                        : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                  }`}>
+                                    {row.slaStatus === 'overdue' ? 'Overdue' : row.slaStatus === 'watch' ? 'Watch' : 'Fast'}
+                                  </span>
+                                </td>
+                                {userRole === 'admin' && (
+                                  <td className="py-2.5 text-right">
+                                    {row.overdue24hCount > 0 || (row.username === 'unassigned' && row.pendingCount > 0) ? (
+                                      <div className="inline-flex items-center gap-1.5 justify-end">
+                                        {row.username === 'unassigned' ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleReassignQueue('unassigned', '')}
+                                            className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer transition"
+                                            title="Round-robin assign all unassigned pending chats"
+                                          >
+                                            <ArrowRightLeft className="h-3 w-3" />
+                                            <span>Auto-Assign</span>
+                                          </button>
+                                        ) : (
+                                          <select
+                                            defaultValue=""
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              e.target.value = '';
+                                              if (val) handleReassignQueue(row.username, val === '__rr__' ? '' : val);
+                                            }}
+                                            className="bg-slate-900 border border-slate-700 text-slate-200 rounded-lg px-2 py-1 text-[10px] font-bold cursor-pointer hover:border-slate-500"
+                                            title={`Reassign overdue (>24h) chats from ${row.displayName}`}
+                                          >
+                                            <option value="">Reassign {row.overdue24hCount}…</option>
+                                            <option value="__rr__">Split Round-Robin</option>
+                                            {activeAssignees
+                                              .filter((c) => normalizeCoordinatorUsername(c.username || c.displayName, coordinators) !== row.username)
+                                              .map((c) => (
+                                                <option key={c.username} value={c.username}>
+                                                  To {c.displayName}
+                                                </option>
+                                              ))}
+                                          </select>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-[10px] text-slate-500 font-bold">Clear</span>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

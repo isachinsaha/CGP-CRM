@@ -9,7 +9,7 @@ import {
   GraduationCap, Globe, Wrench, FileText, Check, Tag, Ban, Trash2
 } from 'lucide-react';
 import LeadWhatsAppChat from './LeadWhatsAppChat.tsx';
-import { getCountryFlagUrl, formatCandidateName, isCoordinatorMatch } from '../utils.ts';
+import { getCountryFlagUrl, formatCandidateName, isCoordinatorMatch, getLeadPendingReplyInfo, isLeadUnassigned } from '../utils.ts';
 import { enqueueOutboxSave, isRetryableHttpStatus, clearLeadDraft } from '../utils/syncOutbox.ts';
 
 interface MessagingCenterProps {
@@ -30,6 +30,8 @@ interface MessagingCenterProps {
   onLeadUpdated?: (updatedLead?: Lead) => void;
   onLeadDeleted?: (leadId: string) => void;
   isRefreshing?: boolean;
+  initialLeadId?: string | null;
+  onClearInitialLeadId?: () => void;
 }
 
 const DEFAULT_AISENSY_TAGS = [
@@ -55,13 +57,16 @@ export default function MessagingCenter({
   onRefreshData,
   onLeadUpdated,
   onLeadDeleted,
-  isRefreshing = false
+  isRefreshing = false,
+  initialLeadId = null,
+  onClearInitialLeadId
 }: MessagingCenterProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'requesting' | 'active' | 'history'>(
     userRole === 'admin' ? 'requesting' : 'active'
   );
   const [replyFilter, setReplyFilter] = useState<'all' | 'pending'>('all');
+  const [sortOrder, setSortOrder] = useState<'auto' | 'oldest' | 'newest'>('auto');
   const [selectedCoordinatorFilter, setSelectedCoordinatorFilter] = useState<string>('');
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [mobileView, setMobileView] = useState<'list' | 'chat'>('list');
@@ -519,6 +524,19 @@ export default function MessagingCenter({
 
       return true;
     }).sort((a, b) => {
+      const effectiveSort = sortOrder === 'auto' ? (replyFilter === 'pending' ? 'oldest' : 'newest') : sortOrder;
+      if (effectiveSort === 'oldest') {
+        const slaA = getLeadPendingReplyInfo(a);
+        const slaB = getLeadPendingReplyInfo(b);
+        if (slaA.isPending && !slaB.isPending) return -1;
+        if (!slaA.isPending && slaB.isPending) return 1;
+        if (slaA.isPending && slaB.isPending) return slaB.waitMs - slaA.waitMs;
+        const aMsgs = a.messages || [];
+        const bMsgs = b.messages || [];
+        const aLatest = aMsgs.length > 0 ? new Date(aMsgs[aMsgs.length - 1].timestamp || 0).getTime() : 0;
+        const bLatest = bMsgs.length > 0 ? new Date(bMsgs[bMsgs.length - 1].timestamp || 0).getTime() : 0;
+        return aLatest - bLatest;
+      }
       // Sort by latest message timestamp descending
       const aMsgs = a.messages || [];
       const bMsgs = b.messages || [];
@@ -526,7 +544,28 @@ export default function MessagingCenter({
       const bLatest = bMsgs.length > 0 ? new Date(bMsgs[bMsgs.length - 1].timestamp || 0).getTime() : 0;
       return bLatest - aLatest;
     });
-  }, [activeChatLeads, searchQuery, filterType, replyFilter, userRole, currentAgentId, selectedCoordinatorFilter]);
+  }, [activeChatLeads, searchQuery, filterType, replyFilter, sortOrder, userRole, currentAgentId, selectedCoordinatorFilter]);
+
+  // Jump directly into a lead chat when triggered from Daily Needs Reply checklist
+  useEffect(() => {
+    if (!initialLeadId) return;
+    const target = leads.find((l) => l.id === initialLeadId);
+    if (target) {
+      setSelectedLeadId(target.id);
+      setMobileView('chat');
+      const unassigned = isLeadUnassigned(target.assignedTo);
+      if (userRole === 'admin' && unassigned) {
+        setFilterType('requesting');
+      } else {
+        const msgs = (target.messages || []).filter((m) => m && m.timestamp);
+        const latestMs = msgs.length > 0 ? new Date(msgs[msgs.length - 1].timestamp || 0).getTime() : 0;
+        const isOld = latestMs > 0 && Date.now() - latestMs > 24 * 60 * 60 * 1000;
+        setFilterType(isOld ? 'history' : 'active');
+      }
+      setReplyFilter('all');
+    }
+    onClearInitialLeadId?.();
+  }, [initialLeadId, leads, userRole, onClearInitialLeadId]);
 
   // Currently active lead for chat panel
   const currentChatLead = useMemo(() => {
@@ -698,6 +737,15 @@ export default function MessagingCenter({
     setIsSavingLead(true);
     setSaveSuccessMsg(null);
     setSaveErrorMsg(null);
+
+    if (
+      leadFormData.stage === 'strong_opportunity' &&
+      currentChatLead.stage !== 'strong_opportunity' &&
+      !String(currentChatLead.resumeUrl || '').trim()
+    ) {
+      setSaveErrorMsg('CV/Resume must be uploaded before moving this lead to Strong Opportunity.');
+      return;
+    }
 
     const currentAssignedClean = String(currentChatLead.assignedTo || '').trim();
     const currentHasRealCoord = currentAssignedClean !== '' && currentAssignedClean.toLowerCase() !== 'unassigned' && currentAssignedClean.toLowerCase() !== 'all';
@@ -1231,6 +1279,18 @@ export default function MessagingCenter({
                   </span>
                 )}
               </button>
+              <button
+                type="button"
+                onClick={() => setSortOrder(prev => prev === 'oldest' ? 'newest' : 'oldest')}
+                className={`px-2 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer shrink-0 ${
+                  (sortOrder === 'oldest' || (sortOrder === 'auto' && replyFilter === 'pending'))
+                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/50'
+                    : 'bg-slate-900/60 text-slate-400 border-slate-700 hover:text-slate-200'
+                }`}
+                title="Toggle chat list order (Oldest Waiting First vs Newest)"
+              >
+                {(sortOrder === 'oldest' || (sortOrder === 'auto' && replyFilter === 'pending')) ? '↑ Oldest' : '↓ Newest'}
+              </button>
             </div>
           )}
         </div>
@@ -1318,15 +1378,25 @@ export default function MessagingCenter({
                               BLOCKED
                             </span>
                           )}
-                          {isReplyPending(lead) && (
-                            <span 
-                              className="shrink-0 text-[8.5px] font-black text-amber-300 bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.2 rounded-full flex items-center gap-0.5 uppercase tracking-wider shadow-2xs"
-                              title="Candidate message waiting for reply from us"
-                            >
-                              <Clock className="h-2 w-2 stroke-[2.5]" />
-                              Reply Pending
-                            </span>
-                          )}
+                          {(() => {
+                            const sla = getLeadPendingReplyInfo(lead);
+                            if (!sla.isPending) return null;
+                            const badgeCls =
+                              sla.severity === 'overdue'
+                                ? 'text-rose-100 bg-rose-600/90 border-rose-400/80 animate-pulse'
+                                : sla.severity === 'warning'
+                                  ? 'text-amber-100 bg-amber-600/80 border-amber-400/70'
+                                  : 'text-emerald-200 bg-emerald-600/30 border-emerald-500/50';
+                            return (
+                              <span
+                                className={`shrink-0 text-[8.5px] font-black border px-1.5 py-0.2 rounded-full flex items-center gap-0.5 uppercase tracking-wider shadow-2xs font-mono ${badgeCls}`}
+                                title={`Waiting ${sla.waitLabel} for team reply (${sla.severity === 'overdue' ? 'OVERDUE >24h' : sla.severity === 'warning' ? '2–24h waiting' : 'Fresh <2h'})`}
+                              >
+                                <Clock className="h-2 w-2 stroke-[2.5]" />
+                                {sla.waitLabel}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <span className="text-[9.5px] font-mono text-slate-500 dark:text-slate-400 shrink-0 font-medium">
                           {formatTime(latestMsg?.timestamp)}

@@ -1,8 +1,8 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { ArrowLeft, ArrowRight, Ban, ExternalLink, MessageSquare, Star } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Ban, Clock, ExternalLink, MessageSquare, Star } from 'lucide-react';
 import { Lead, LeadStage } from '../types.ts';
-import { getCountryFlagUrl, formatCandidateName } from '../utils';
+import { getCountryFlagUrl, formatCandidateName, getLeadPendingReplyInfo } from '../utils';
 
 export function getStageNeighbors(current: LeadStage): { prev: LeadStage | null; next: LeadStage | null } {
   const list: LeadStage[] = ['new', 'in_discussion', 'strong_opportunity', 'office_visited', 'won', 'cold_leads', 'lost'];
@@ -133,19 +133,28 @@ export const LeadCard: React.FC<LeadCardProps> = ({
           </span>
 
           {(() => {
-            const unreadCount = (lead.messages || []).filter(m => m && m.sender === 'lead' && m.status !== 'read').length;
-            if (unreadCount > 0) {
-              return (
-                <span
-                  className="shrink-0 text-[11px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 shadow-2xs font-mono border text-emerald-950 dark:text-emerald-100 bg-emerald-400 dark:bg-emerald-900/60 border-emerald-500/50 dark:border-emerald-500/60 animate-pulse"
-                  title={`${unreadCount} unread WhatsApp message${unreadCount > 1 ? 's' : ''} received`}
-                >
-                  <MessageSquare className="h-3 w-3 fill-emerald-400 text-emerald-100" />
-                  <span>{unreadCount}</span>
-                </span>
-              );
-            }
-            return null;
+            const sla = getLeadPendingReplyInfo(lead);
+            if (!sla.isPending) return null;
+            const badgeClasses =
+              sla.severity === 'overdue'
+                ? 'text-rose-100 bg-rose-600/90 border-rose-400/80 animate-pulse'
+                : sla.severity === 'warning'
+                  ? 'text-amber-100 bg-amber-600/80 border-amber-400/70'
+                  : 'text-emerald-950 dark:text-emerald-100 bg-emerald-400 dark:bg-emerald-900/70 border-emerald-500/60';
+            const severityLabel =
+              sla.severity === 'overdue' ? 'Overdue >24h' : sla.severity === 'warning' ? 'Waiting 2–24h' : 'Fresh <2h';
+            return (
+              <span
+                className={`shrink-0 text-[10.5px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 shadow-2xs font-mono border ${badgeClasses}`}
+                title={`${severityLabel} • ${sla.unreadCount} unread message${sla.unreadCount > 1 ? 's' : ''} • Waiting ${sla.waitLabel} for reply`}
+              >
+                <Clock className="h-2.5 w-2.5 shrink-0" />
+                <span>{sla.waitLabel}</span>
+                {sla.unreadCount > 1 && (
+                  <span className="opacity-85">({sla.unreadCount})</span>
+                )}
+              </span>
+            );
           })()}
         </div>
 
