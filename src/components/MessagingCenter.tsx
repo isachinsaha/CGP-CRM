@@ -9,7 +9,7 @@ import {
   GraduationCap, Globe, Wrench, FileText, Check, Tag, Ban, Trash2
 } from 'lucide-react';
 import LeadWhatsAppChat from './LeadWhatsAppChat.tsx';
-import { getCountryFlagUrl, formatCandidateName, isCoordinatorMatch, getLeadPendingReplyInfo, isLeadUnassigned } from '../utils.ts';
+import { getCountryFlagUrl, formatCandidateName, isCoordinatorMatch, getLeadPendingReplyInfo, isLeadUnassigned, getLeadAdCampaign, AdCampaignInfo } from '../utils.ts';
 import { enqueueOutboxSave, isRetryableHttpStatus, clearLeadDraft } from '../utils/syncOutbox.ts';
 
 interface MessagingCenterProps {
@@ -68,6 +68,7 @@ export default function MessagingCenter({
   const [replyFilter, setReplyFilter] = useState<'all' | 'pending'>('all');
   const [sortOrder, setSortOrder] = useState<'auto' | 'oldest' | 'newest'>('auto');
   const [selectedCoordinatorFilter, setSelectedCoordinatorFilter] = useState<string>('');
+  const [selectedCampaignFilter, setSelectedCampaignFilter] = useState<string>('');
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [mobileView, setMobileView] = useState<'list' | 'chat'>('list');
   const [showLeadDetailsPanel, setShowLeadDetailsPanel] = useState(userRole === 'admin');
@@ -472,17 +473,25 @@ export default function MessagingCenter({
     }, 0);
   }, [activeChatLeads, currentAgentId, userRole, selectedCoordinatorFilter]);
 
-  // Filtered leads based on RBAC (Admin vs Coordinator) and active filter
-  const filteredChatLeads = useMemo(() => {
+  // Precompute detected Meta Ads campaign per lead (in memory, zero extra reads)
+  const leadCampaignMap = useMemo(() => {
+    const map = new Map<string, AdCampaignInfo>();
+    activeChatLeads.forEach(l => {
+      map.set(l.id, getLeadAdCampaign(l));
+    });
+    return map;
+  }, [activeChatLeads]);
+
+  // Leads matching active tab + RBAC + coordinator filter + reply filter (before campaign & search)
+  const tabBaseLeads = useMemo(() => {
     return activeChatLeads.filter(lead => {
-      const isUnassigned = !lead.assignedTo || 
-        lead.assignedTo.toLowerCase() === 'unassigned' || 
+      const isUnassigned = !lead.assignedTo ||
+        lead.assignedTo.toLowerCase() === 'unassigned' ||
         lead.assignedTo.toLowerCase() === 'all' ||
         lead.assignedTo.trim() === '';
       const olderThan24h = isOlderThan24Hours(lead);
       const assignedToMe = isAssignedToAgent(lead, currentAgentId);
 
-      // Admin coordinator filter (applies to active and history tabs, since requesting is unassigned)
       if (userRole === 'admin' && selectedCoordinatorFilter && filterType !== 'requesting') {
         if (selectedCoordinatorFilter === 'unassigned') {
           if (!isUnassigned) return false;
@@ -491,21 +500,51 @@ export default function MessagingCenter({
         }
       }
 
-      // Requesting: Always unassigned candidates waiting for assignment & action
       if (filterType === 'requesting') {
-        if (!isUnassigned) return false;
-      } 
-      // Active: Assigned (All for admin, Me for coordinator), not older than 24h
-      else if (filterType === 'active') {
+        return isUnassigned;
+      }
+      if (filterType === 'active') {
         if (olderThan24h || isUnassigned) return false;
         if (userRole !== 'admin' && !assignedToMe) return false;
         if (replyFilter === 'pending' && !isReplyPending(lead)) return false;
+        return true;
       }
-      // History: Older than 24h
-      else if (filterType === 'history') {
-        if (!olderThan24h) return false;
-        if (userRole !== 'admin' && !assignedToMe) return false;
-        if (replyFilter === 'pending' && !isReplyPending(lead)) return false;
+      if (!olderThan24h) return false;
+      if (userRole !== 'admin' && !assignedToMe) return false;
+      if (replyFilter === 'pending' && !isReplyPending(lead)) return false;
+      return true;
+    });
+  }, [activeChatLeads, filterType, replyFilter, userRole, currentAgentId, selectedCoordinatorFilter]);
+
+  // Live campaign breakdown with exact lead counts for the active tab
+  const campaignBreakdown = useMemo(() => {
+    const counts = new Map<string, { info: AdCampaignInfo; count: number }>();
+    tabBaseLeads.forEach(l => {
+      const info = leadCampaignMap.get(l.id) || getLeadAdCampaign(l);
+      const prev = counts.get(info.key);
+      if (prev) prev.count++;
+      else counts.set(info.key, { info, count: 1 });
+    });
+    return Array.from(counts.values()).sort((a, b) => {
+      if (a.info.key === 'other' && b.info.key !== 'other') return 1;
+      if (b.info.key === 'other' && a.info.key !== 'other') return -1;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.info.label.localeCompare(b.info.label);
+    });
+  }, [tabBaseLeads, leadCampaignMap]);
+
+  const selectedCampaignLabel = useMemo(() => {
+    if (!selectedCampaignFilter) return '';
+    const match = campaignBreakdown.find(c => c.info.key === selectedCampaignFilter);
+    return match ? match.info.label : selectedCampaignFilter;
+  }, [selectedCampaignFilter, campaignBreakdown]);
+
+  // Filtered leads based on RBAC, tab, campaign, search, and sort order
+  const filteredChatLeads = useMemo(() => {
+    return tabBaseLeads.filter(lead => {
+      const campaignInfo = leadCampaignMap.get(lead.id) || getLeadAdCampaign(lead);
+      if (selectedCampaignFilter && campaignInfo.key !== selectedCampaignFilter) {
+        return false;
       }
 
       // Search query
@@ -517,9 +556,10 @@ export default function MessagingCenter({
         const matchProject = lead.project?.toLowerCase().includes(q);
         const matchPosition = lead.position?.toLowerCase().includes(q);
         const matchCoord = lead.assignedTo?.toLowerCase().includes(q);
+        const matchCampaign = campaignInfo.label.toLowerCase().includes(q);
         const matchTags = (lead.tags || []).some(t => t.toLowerCase().includes(q));
         const matchMsg = (lead.messages || []).some(m => m.text?.toLowerCase().includes(q));
-        return matchName || matchPhone || matchOrigin || matchProject || matchPosition || matchCoord || matchTags || matchMsg;
+        return matchName || matchPhone || matchOrigin || matchProject || matchPosition || matchCoord || matchCampaign || matchTags || matchMsg;
       }
 
       return true;
@@ -544,7 +584,7 @@ export default function MessagingCenter({
       const bLatest = bMsgs.length > 0 ? new Date(bMsgs[bMsgs.length - 1].timestamp || 0).getTime() : 0;
       return bLatest - aLatest;
     });
-  }, [activeChatLeads, searchQuery, filterType, replyFilter, sortOrder, userRole, currentAgentId, selectedCoordinatorFilter]);
+  }, [tabBaseLeads, leadCampaignMap, selectedCampaignFilter, searchQuery, replyFilter, sortOrder]);
 
   // Jump directly into a lead chat when triggered from Daily Needs Reply checklist
   useEffect(() => {
@@ -1245,6 +1285,77 @@ export default function MessagingCenter({
             </button>
           </div>
 
+          {/* Meta Ads Campaign Filter & Live Breakdown Counts */}
+          <div className="space-y-1.5 pt-0.5">
+            <div className="flex items-center gap-1.5 bg-slate-800/95 p-1.5 px-2.5 rounded-xl border border-slate-750">
+              <Filter className="h-3 w-3 text-cyan-400 shrink-0" />
+              <span className="text-[10px] font-black text-slate-400 uppercase shrink-0">Campaign:</span>
+              <select
+                value={selectedCampaignFilter}
+                onChange={(e) => setSelectedCampaignFilter(e.target.value)}
+                className="flex-1 min-w-0 bg-transparent border-none p-0 focus:ring-0 text-xs font-black text-slate-100 focus:outline-hidden cursor-pointer truncate"
+                aria-label="Filter chats by Meta Ads campaign"
+              >
+                <option value="" className="bg-slate-900 text-slate-100 font-sans font-medium text-xs">
+                  All Campaigns ({tabBaseLeads.length})
+                </option>
+                {campaignBreakdown.map(({ info, count }) => (
+                  <option key={info.key} value={info.key} className="bg-slate-900 text-slate-100 font-sans font-medium text-xs">
+                    {info.label} ({count})
+                  </option>
+                ))}
+                {selectedCampaignFilter && !campaignBreakdown.some(c => c.info.key === selectedCampaignFilter) && (
+                  <option value={selectedCampaignFilter} className="bg-slate-900 text-slate-100 font-sans font-medium text-xs">
+                    {selectedCampaignLabel} (0)
+                  </option>
+                )}
+              </select>
+              {selectedCampaignFilter && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedCampaignFilter('')}
+                  className="text-[9.5px] font-black text-rose-300 hover:text-rose-200 px-1.5 py-0.5 rounded bg-rose-950/60 border border-rose-500/40 cursor-pointer shrink-0"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {campaignBreakdown.length > 0 && (
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:thin]">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCampaignFilter('')}
+                  className={`shrink-0 text-[9.5px] font-black px-2 py-0.5 rounded-md border transition-all cursor-pointer flex items-center gap-1 ${
+                    !selectedCampaignFilter
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-xs'
+                      : 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-750'
+                  }`}
+                >
+                  <span>All</span>
+                  <span className="font-mono opacity-90">{tabBaseLeads.length}</span>
+                </button>
+                {campaignBreakdown.map(({ info, count }) => {
+                  const isActive = selectedCampaignFilter === info.key;
+                  return (
+                    <button
+                      key={info.key}
+                      type="button"
+                      onClick={() => setSelectedCampaignFilter(isActive ? '' : info.key)}
+                      title={`${info.label}: ${count} lead${count === 1 ? '' : 's'}`}
+                      className={`shrink-0 text-[9.5px] font-black px-2 py-0.5 rounded-md border transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap ${
+                        isActive ? info.activePillCls : info.pillCls
+                      }`}
+                    >
+                      <span>{info.shortLabel}</span>
+                      <span className="font-mono opacity-95">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Sub-filter for Active Chats & History: All Chats vs Reply Pending (for both Admin & Coordinators) */}
           {(filterType === 'active' || filterType === 'history') && (
             <div className="flex items-center gap-1.5 bg-slate-800/90 p-1 rounded-xl border border-slate-750 mt-1.5">
@@ -1304,24 +1415,37 @@ export default function MessagingCenter({
                   <MessageSquare className="h-5 w-5" />
                 </div>
                 <p className="text-xs font-bold">
-                  {replyFilter === 'pending'
-                    ? `No chats waiting for reply in ${filterType === 'active' ? 'Active Chats' : 'History'}`
-                    : filterType === 'requesting' 
-                      ? 'No unassigned chats in Requesting' 
-                      : filterType === 'history' 
-                        ? 'No chat history older than 24 hours' 
-                        : 'No conversations found'}
+                  {selectedCampaignFilter
+                    ? `No leads for "${selectedCampaignLabel}" in this tab`
+                    : replyFilter === 'pending'
+                      ? `No chats waiting for reply in ${filterType === 'active' ? 'Active Chats' : 'History'}`
+                      : filterType === 'requesting' 
+                        ? 'No unassigned chats in Requesting' 
+                        : filterType === 'history' 
+                          ? 'No chat history older than 24 hours' 
+                          : 'No conversations found'}
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  {replyFilter === 'pending'
-                    ? 'All candidate messages have received replies from the team!'
-                    : filterType === 'requesting' 
-                      ? 'All inbound candidate messages have been assigned to coordinators!' 
-                      : filterType === 'history'
-                        ? 'Conversations older than 24 hours will automatically archive here.'
-                        : 'Assigned candidate messages will appear here.'}
+                  {selectedCampaignFilter
+                    ? 'Try switching to another campaign or clear the campaign filter.'
+                    : replyFilter === 'pending'
+                      ? 'All candidate messages have received replies from the team!'
+                      : filterType === 'requesting' 
+                        ? 'All inbound candidate messages have been assigned to coordinators!' 
+                        : filterType === 'history'
+                          ? 'Conversations older than 24 hours will automatically archive here.'
+                          : 'Assigned candidate messages will appear here.'}
                 </p>
-                {replyFilter === 'pending' && (
+                {selectedCampaignFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCampaignFilter('')}
+                    className="text-xs text-cyan-400 hover:underline font-bold mt-2 cursor-pointer inline-block"
+                  >
+                    View all campaigns
+                  </button>
+                )}
+                {!selectedCampaignFilter && replyFilter === 'pending' && (
                   <button
                     type="button"
                     onClick={() => setReplyFilter('all')}
@@ -1420,19 +1544,37 @@ export default function MessagingCenter({
                         )}
                       </div>
 
-                      {/* Tag Chips */}
-                      {lead.tags && lead.tags.length > 0 && (
-                        <div className="flex items-center gap-1 flex-wrap mb-1">
-                          {lead.tags.slice(0, 2).map((t, idx) => (
-                            <span key={idx} className="bg-slate-800 dark:bg-slate-800 text-slate-400 dark:text-slate-300 px-1.5 py-0.2 rounded text-[8.5px] font-bold">
-                              {t}
+                      {/* Campaign & Tag Chips */}
+                      {(() => {
+                        const campaignInfo = leadCampaignMap.get(lead.id) || getLeadAdCampaign(lead);
+                        const extraTags = (lead.tags || []).filter(t => {
+                          const tl = String(t || '').trim().toLowerCase();
+                          if (!tl) return false;
+                          // Avoid repeating plain country tag when the specific campaign badge already names it
+                          if (campaignInfo.key !== 'other' && (tl === 'kuwait' || tl === 'japan' || tl === 'albania' || tl === 'dubai' || tl === 'oman' || tl === 'maldives' || tl === 'qatar' || tl === 'poland' || tl === 'israel' || tl === 'malta' || tl === 'greece' || tl === 'germany')) {
+                            return false;
+                          }
+                          return true;
+                        });
+                        return (
+                          <div className="flex items-center gap-1 flex-wrap mb-1">
+                            <span
+                              className={`px-1.5 py-0.2 rounded text-[8.5px] font-black uppercase tracking-wide border ${campaignInfo.badgeCls}`}
+                              title={`Campaign: ${campaignInfo.label}`}
+                            >
+                              {campaignInfo.shortLabel}
                             </span>
-                          ))}
-                          {lead.tags.length > 2 && (
-                            <span className="text-[8.5px] text-slate-400 font-bold">+{lead.tags.length - 2}</span>
-                          )}
-                        </div>
-                      )}
+                            {extraTags.slice(0, 2).map((t, idx) => (
+                              <span key={idx} className="bg-slate-800 dark:bg-slate-800 text-slate-400 dark:text-slate-300 px-1.5 py-0.2 rounded text-[8.5px] font-bold">
+                                {t}
+                              </span>
+                            ))}
+                            {extraTags.length > 2 && (
+                              <span className="text-[8.5px] text-slate-400 font-bold">+{extraTags.length - 2}</span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Latest Message Snippet */}
                       <div className="flex items-center justify-between gap-2">

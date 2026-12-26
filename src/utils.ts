@@ -836,3 +836,391 @@ export function fillPoliteTemplate(
     .replace(/\{role\}/g, role)
     .replace(/\{country\}/g, country);
 }
+
+export interface AdCampaignInfo {
+  key: string;
+  label: string;
+  shortLabel: string;
+  badgeCls: string;
+  pillCls: string;
+  activePillCls: string;
+}
+
+const AD_CAMPAIGN_DEFS: Record<string, AdCampaignInfo> = {
+  kuwait_food_runner: {
+    key: 'kuwait_food_runner',
+    label: 'Kuwait Food Runner',
+    shortLabel: 'KW • Food Runner',
+    badgeCls: 'bg-orange-500/20 text-orange-200 border-orange-400/50',
+    pillCls: 'bg-orange-950/50 text-orange-200 border-orange-500/35 hover:bg-orange-900/50',
+    activePillCls: 'bg-orange-500 text-slate-950 border-orange-400 shadow-xs'
+  },
+  kuwait_hospitality_iga: {
+    key: 'kuwait_hospitality_iga',
+    label: 'Kuwait Hospitality (IGA)',
+    shortLabel: 'KW • Hospitality IGA',
+    badgeCls: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50',
+    pillCls: 'bg-cyan-950/50 text-cyan-200 border-cyan-500/35 hover:bg-cyan-900/50',
+    activePillCls: 'bg-cyan-400 text-slate-950 border-cyan-300 shadow-xs'
+  },
+  kuwait_waiter: {
+    key: 'kuwait_waiter',
+    label: 'Kuwait Waiter',
+    shortLabel: 'KW • Waiter',
+    badgeCls: 'bg-teal-500/20 text-teal-200 border-teal-400/50',
+    pillCls: 'bg-teal-950/50 text-teal-200 border-teal-500/35 hover:bg-teal-900/50',
+    activePillCls: 'bg-teal-400 text-slate-950 border-teal-300 shadow-xs'
+  },
+  kuwait_barista: {
+    key: 'kuwait_barista',
+    label: 'Kuwait Barista',
+    shortLabel: 'KW • Barista',
+    badgeCls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50',
+    pillCls: 'bg-emerald-950/50 text-emerald-200 border-emerald-500/35 hover:bg-emerald-900/50',
+    activePillCls: 'bg-emerald-400 text-slate-950 border-emerald-300 shadow-xs'
+  },
+  kuwait_kitchen: {
+    key: 'kuwait_kitchen',
+    label: 'Kuwait Kitchen / Cook',
+    shortLabel: 'KW • Kitchen',
+    badgeCls: 'bg-lime-500/20 text-lime-200 border-lime-400/50',
+    pillCls: 'bg-lime-950/50 text-lime-200 border-lime-500/35 hover:bg-lime-900/50',
+    activePillCls: 'bg-lime-400 text-slate-950 border-lime-300 shadow-xs'
+  },
+  kuwait_other: {
+    key: 'kuwait_other',
+    label: 'Kuwait (Other)',
+    shortLabel: 'Kuwait',
+    badgeCls: 'bg-sky-500/20 text-sky-200 border-sky-400/50',
+    pillCls: 'bg-sky-950/50 text-sky-200 border-sky-500/35 hover:bg-sky-900/50',
+    activePillCls: 'bg-sky-400 text-slate-950 border-sky-300 shadow-xs'
+  },
+  japan_teacher: {
+    key: 'japan_teacher',
+    label: 'Japan Teacher',
+    shortLabel: 'Japan • Teacher',
+    badgeCls: 'bg-rose-500/20 text-rose-200 border-rose-400/50',
+    pillCls: 'bg-rose-950/50 text-rose-200 border-rose-500/35 hover:bg-rose-900/50',
+    activePillCls: 'bg-rose-500 text-white border-rose-400 shadow-xs'
+  },
+  japan_ssw: {
+    key: 'japan_ssw',
+    label: 'Japan (SSW)',
+    shortLabel: 'Japan',
+    badgeCls: 'bg-rose-500/20 text-rose-200 border-rose-400/50',
+    pillCls: 'bg-rose-950/50 text-rose-200 border-rose-500/35 hover:bg-rose-900/50',
+    activePillCls: 'bg-rose-500 text-white border-rose-400 shadow-xs'
+  },
+  albania: {
+    key: 'albania',
+    label: 'Albania',
+    shortLabel: 'Albania',
+    badgeCls: 'bg-violet-500/20 text-violet-200 border-violet-400/50',
+    pillCls: 'bg-violet-950/50 text-violet-200 border-violet-500/35 hover:bg-violet-900/50',
+    activePillCls: 'bg-violet-500 text-white border-violet-400 shadow-xs'
+  },
+  dubai_cashier: {
+    key: 'dubai_cashier',
+    label: 'Dubai Cashier',
+    shortLabel: 'Dubai • Cashier',
+    badgeCls: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50',
+    pillCls: 'bg-indigo-950/50 text-indigo-200 border-indigo-500/35 hover:bg-indigo-900/50',
+    activePillCls: 'bg-indigo-500 text-white border-indigo-400 shadow-xs'
+  },
+  dubai_housekeeping: {
+    key: 'dubai_housekeeping',
+    label: 'Dubai Housekeeping',
+    shortLabel: 'Dubai • HK',
+    badgeCls: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50',
+    pillCls: 'bg-indigo-950/50 text-indigo-200 border-indigo-500/35 hover:bg-indigo-900/50',
+    activePillCls: 'bg-indigo-500 text-white border-indigo-400 shadow-xs'
+  },
+  uae_sales: {
+    key: 'uae_sales',
+    label: 'Dubai / UAE Sales',
+    shortLabel: 'UAE • Sales',
+    badgeCls: 'bg-blue-500/20 text-blue-200 border-blue-400/50',
+    pillCls: 'bg-blue-950/50 text-blue-200 border-blue-500/35 hover:bg-blue-900/50',
+    activePillCls: 'bg-blue-500 text-white border-blue-400 shadow-xs'
+  },
+  dubai_other: {
+    key: 'dubai_other',
+    label: 'Dubai / UAE',
+    shortLabel: 'Dubai / UAE',
+    badgeCls: 'bg-blue-500/20 text-blue-200 border-blue-400/50',
+    pillCls: 'bg-blue-950/50 text-blue-200 border-blue-500/35 hover:bg-blue-900/50',
+    activePillCls: 'bg-blue-500 text-white border-blue-400 shadow-xs'
+  },
+  oman_sales: {
+    key: 'oman_sales',
+    label: 'Oman Sales',
+    shortLabel: 'Oman • Sales',
+    badgeCls: 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50',
+    pillCls: 'bg-fuchsia-950/50 text-fuchsia-200 border-fuchsia-500/35 hover:bg-fuchsia-900/50',
+    activePillCls: 'bg-fuchsia-500 text-white border-fuchsia-400 shadow-xs'
+  },
+  oman_other: {
+    key: 'oman_other',
+    label: 'Oman',
+    shortLabel: 'Oman',
+    badgeCls: 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50',
+    pillCls: 'bg-fuchsia-950/50 text-fuchsia-200 border-fuchsia-500/35 hover:bg-fuchsia-900/50',
+    activePillCls: 'bg-fuchsia-500 text-white border-fuchsia-400 shadow-xs'
+  },
+  maldives: {
+    key: 'maldives',
+    label: 'Maldives',
+    shortLabel: 'Maldives',
+    badgeCls: 'bg-teal-500/20 text-teal-200 border-teal-400/50',
+    pillCls: 'bg-teal-950/50 text-teal-200 border-teal-500/35 hover:bg-teal-900/50',
+    activePillCls: 'bg-teal-400 text-slate-950 border-teal-300 shadow-xs'
+  },
+  qatar_nurse: {
+    key: 'qatar_nurse',
+    label: 'Qatar Nurse',
+    shortLabel: 'Qatar • Nurse',
+    badgeCls: 'bg-pink-500/20 text-pink-200 border-pink-400/50',
+    pillCls: 'bg-pink-950/50 text-pink-200 border-pink-500/35 hover:bg-pink-900/50',
+    activePillCls: 'bg-pink-500 text-white border-pink-400 shadow-xs'
+  },
+  qatar_other: {
+    key: 'qatar_other',
+    label: 'Qatar',
+    shortLabel: 'Qatar',
+    badgeCls: 'bg-pink-500/20 text-pink-200 border-pink-400/50',
+    pillCls: 'bg-pink-950/50 text-pink-200 border-pink-500/35 hover:bg-pink-900/50',
+    activePillCls: 'bg-pink-500 text-white border-pink-400 shadow-xs'
+  },
+  taxi_driver: {
+    key: 'taxi_driver',
+    label: 'Taxi Driver',
+    shortLabel: 'Taxi Driver',
+    badgeCls: 'bg-yellow-500/20 text-yellow-200 border-yellow-400/50',
+    pillCls: 'bg-yellow-950/50 text-yellow-200 border-yellow-500/35 hover:bg-yellow-900/50',
+    activePillCls: 'bg-yellow-400 text-slate-950 border-yellow-300 shadow-xs'
+  },
+  poland: {
+    key: 'poland',
+    label: 'Poland',
+    shortLabel: 'Poland',
+    badgeCls: 'bg-purple-500/20 text-purple-200 border-purple-400/50',
+    pillCls: 'bg-purple-950/50 text-purple-200 border-purple-500/35 hover:bg-purple-900/50',
+    activePillCls: 'bg-purple-500 text-white border-purple-400 shadow-xs'
+  },
+  israel: {
+    key: 'israel',
+    label: 'Israel',
+    shortLabel: 'Israel',
+    badgeCls: 'bg-sky-500/20 text-sky-200 border-sky-400/50',
+    pillCls: 'bg-sky-950/50 text-sky-200 border-sky-500/35 hover:bg-sky-900/50',
+    activePillCls: 'bg-sky-400 text-slate-950 border-sky-300 shadow-xs'
+  },
+  malta: {
+    key: 'malta',
+    label: 'Malta',
+    shortLabel: 'Malta',
+    badgeCls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50',
+    pillCls: 'bg-emerald-950/50 text-emerald-200 border-emerald-500/35 hover:bg-emerald-900/50',
+    activePillCls: 'bg-emerald-400 text-slate-950 border-emerald-300 shadow-xs'
+  },
+  greece: {
+    key: 'greece',
+    label: 'Greece',
+    shortLabel: 'Greece',
+    badgeCls: 'bg-sky-500/20 text-sky-200 border-sky-400/50',
+    pillCls: 'bg-sky-950/50 text-sky-200 border-sky-500/35 hover:bg-sky-900/50',
+    activePillCls: 'bg-sky-400 text-slate-950 border-sky-300 shadow-xs'
+  },
+  germany: {
+    key: 'germany',
+    label: 'Germany',
+    shortLabel: 'Germany',
+    badgeCls: 'bg-amber-500/20 text-amber-200 border-amber-400/50',
+    pillCls: 'bg-amber-950/50 text-amber-200 border-amber-500/35 hover:bg-amber-900/50',
+    activePillCls: 'bg-amber-500 text-slate-950 border-amber-400 shadow-xs'
+  },
+  europe: {
+    key: 'europe',
+    label: 'Europe',
+    shortLabel: 'Europe',
+    badgeCls: 'bg-violet-500/20 text-violet-200 border-violet-400/50',
+    pillCls: 'bg-violet-950/50 text-violet-200 border-violet-500/35 hover:bg-violet-900/50',
+    activePillCls: 'bg-violet-500 text-white border-violet-400 shadow-xs'
+  },
+  other: {
+    key: 'other',
+    label: 'Direct / General',
+    shortLabel: 'Direct',
+    badgeCls: 'bg-slate-700/70 text-slate-300 border-slate-600/80',
+    pillCls: 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-700',
+    activePillCls: 'bg-slate-200 text-slate-950 border-white shadow-xs'
+  }
+};
+
+/**
+ * Classifies a lead into its specific Meta Ads campaign using the candidate's
+ * first inbound WhatsApp message first (since Meta ad templates are kept distinct
+ * there), then falling back to structured campaign, project, position, country, and tags.
+ * Runs purely in memory with zero Firestore reads/writes.
+ */
+export function getLeadAdCampaign(lead: {
+  campaign?: string | null;
+  project?: string | null;
+  position?: string | null;
+  country?: string | null;
+  tags?: string[] | null;
+  messages?: Array<{ sender?: string; text?: string | null }> | null;
+}): AdCampaignInfo {
+  const leadMsgs = Array.isArray(lead.messages)
+    ? lead.messages.filter(m => m && m.sender === 'lead' && m.text)
+    : [];
+  const firstMsg = String(leadMsgs[0]?.text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const campaign = String(lead.campaign || '').trim().toLowerCase();
+  const project = String(lead.project || '').trim().toLowerCase();
+  const position = String(lead.position || '').trim().toLowerCase();
+  const country = String(lead.country || '').trim().toLowerCase();
+  const tagsStr = Array.isArray(lead.tags) ? lead.tags.join(' ').toLowerCase() : '';
+  const metaAll = `${campaign} ${project} ${country} ${position} ${tagsStr}`;
+
+  // 1. Prioritize exact Meta Ads first inbound message patterns
+  if (firstMsg) {
+    if (/(kuwait.*food\s*runner|food\s*runner.*kuwait|interested in.*food\s*runner)/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.kuwait_food_runner;
+    }
+    if (/(kuwait.*(hospitality|iga)|iga.*kuwait)/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.kuwait_hospitality_iga;
+    }
+    if (/(kuwait.*waiter|waiter\s*job.*kuwait)/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.kuwait_waiter;
+    }
+    if (/kuwait.*barista|barista.*kuwait/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.kuwait_barista;
+    }
+    if (/kuwait.*(cook|commi|kitchen|chef|culinary)/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.kuwait_kitchen;
+    }
+    if (/interested in.*dubai.*cashier|dubai.*cashier\s*job/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.dubai_cashier;
+    }
+    if (/interested in.*dubai.*house\s*keep|dubai.*house\s*keep/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.dubai_housekeeping;
+    }
+    if (/(dubai|u\.?a\.?e\.?).*(sales|big\s*mart)|interested in.*(dubai|u\.?a\.?e\.?).*sales/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.uae_sales;
+    }
+    if (/interested in.*oman.*sales|oman.*sales\s*job/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.oman_sales;
+    }
+    if (/interested in.*taxi\s*driver|taxi\s*driver\s*job/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.taxi_driver;
+    }
+    if (/interested in.*qatar.*nurse|qatar.*nurse\s*job/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.qatar_nurse;
+    }
+    if (/interested in.*albania|\balbania\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.albania;
+    }
+    if (/interested in.*japan|\bjapan\s*job\b|\bssw\s*visa\b/i.test(firstMsg)) {
+      return project.includes('teacher') ? AD_CAMPAIGN_DEFS.japan_teacher : AD_CAMPAIGN_DEFS.japan_ssw;
+    }
+    if (/interested in.*maldives|\bmaldives\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.maldives;
+    }
+    if (/interested in.*poland|\bpoland\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.poland;
+    }
+    if (/interested in.*israel|\bisrael\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.israel;
+    }
+    if (/interested in.*malta|\bmalta\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.malta;
+    }
+    if (/interested in.*greece|\bgreece\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.greece;
+    }
+    if (/interested in.*germany|\bgermany\s*job\b/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.germany;
+    }
+    if (/interested in.*oman/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.oman_other;
+    }
+    if (/interested in.*dubai/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.dubai_other;
+    }
+    if (/interested in.*qatar/i.test(firstMsg)) {
+      return AD_CAMPAIGN_DEFS.qatar_other;
+    }
+    if (/interested in.*kuwait/i.test(firstMsg)) {
+      if (position.includes('food runner')) return AD_CAMPAIGN_DEFS.kuwait_food_runner;
+      if (position.includes('waiter')) return AD_CAMPAIGN_DEFS.kuwait_waiter;
+      if (position.includes('barista')) return AD_CAMPAIGN_DEFS.kuwait_barista;
+      if (project.includes('iga') || position.includes('hospitality') || project.includes('hospitality')) {
+        return AD_CAMPAIGN_DEFS.kuwait_hospitality_iga;
+      }
+      return AD_CAMPAIGN_DEFS.kuwait_other;
+    }
+  }
+
+  // 2. Fallback to structured lead fields (campaign, project, country, position, tags)
+  const isKuwait = country.includes('kuwait') || campaign.includes('kuwait') || project.includes('kuwait') || project === 'iga' || /\bkuwait\b/.test(tagsStr);
+  if (isKuwait) {
+    if (position.includes('food runner') || tagsStr.includes('food runner')) return AD_CAMPAIGN_DEFS.kuwait_food_runner;
+    if (campaign.includes('waiter') || position.includes('waiter')) return AD_CAMPAIGN_DEFS.kuwait_waiter;
+    if (position.includes('barista') || tagsStr.includes('barista')) return AD_CAMPAIGN_DEFS.kuwait_barista;
+    if (campaign.includes('culinary') || campaign.includes('kitchen') || /\b(cook|commi|chef)\b/.test(position)) {
+      return AD_CAMPAIGN_DEFS.kuwait_kitchen;
+    }
+    if (project === 'iga' || project.includes('iga') || position.includes('hospitality') || project.includes('hospitality')) {
+      return AD_CAMPAIGN_DEFS.kuwait_hospitality_iga;
+    }
+    return AD_CAMPAIGN_DEFS.kuwait_other;
+  }
+
+  if (country.includes('japan') || campaign.includes('japan') || project.includes('japan') || /\bjapan\b/.test(tagsStr)) {
+    return project.includes('teacher') ? AD_CAMPAIGN_DEFS.japan_teacher : AD_CAMPAIGN_DEFS.japan_ssw;
+  }
+  if (country.includes('albania') || campaign.includes('albania') || project.includes('albania') || /\balbania\b/.test(tagsStr)) {
+    return AD_CAMPAIGN_DEFS.albania;
+  }
+  if (country.includes('maldives') || campaign.includes('maldives') || /\bmaldives\b/.test(tagsStr)) {
+    return AD_CAMPAIGN_DEFS.maldives;
+  }
+  if (project.includes('taxi') || position.includes('taxi driver')) {
+    return AD_CAMPAIGN_DEFS.taxi_driver;
+  }
+  if (country.includes('dubai') || country.includes('u.a.e') || country.includes('uae') || campaign.includes('dubai') || campaign.includes('u.a.e') || project.includes('big mart')) {
+    if (position.includes('cashier')) return AD_CAMPAIGN_DEFS.dubai_cashier;
+    if (position.includes('housekeeping') || position.includes('house keeping')) return AD_CAMPAIGN_DEFS.dubai_housekeeping;
+    if (campaign.includes('sales') || project.includes('big mart') || position.includes('sales')) return AD_CAMPAIGN_DEFS.uae_sales;
+    return AD_CAMPAIGN_DEFS.dubai_other;
+  }
+  if (country.includes('oman') || campaign.includes('oman')) {
+    if (campaign.includes('sales') || position.includes('sales')) return AD_CAMPAIGN_DEFS.oman_sales;
+    return AD_CAMPAIGN_DEFS.oman_other;
+  }
+  if (country.includes('qatar') || campaign.includes('qatar')) {
+    if (campaign.includes('nurse') || position.includes('nurse')) return AD_CAMPAIGN_DEFS.qatar_nurse;
+    return AD_CAMPAIGN_DEFS.qatar_other;
+  }
+  if (country.includes('poland') || campaign.includes('poland') || project.includes('poland')) {
+    return AD_CAMPAIGN_DEFS.poland;
+  }
+  if (country.includes('israel') || campaign.includes('israel') || project.includes('israel')) {
+    return AD_CAMPAIGN_DEFS.israel;
+  }
+  if (country.includes('malta') || campaign.includes('malta') || project.includes('malta')) {
+    return AD_CAMPAIGN_DEFS.malta;
+  }
+  if (country.includes('greece') || campaign.includes('greece')) {
+    return AD_CAMPAIGN_DEFS.greece;
+  }
+  if (country.includes('germany') || campaign.includes('germany')) {
+    return AD_CAMPAIGN_DEFS.germany;
+  }
+  if (country.includes('europe') || campaign.includes('europe') || project.includes('europe') || /\beurope\b/.test(metaAll)) {
+    return AD_CAMPAIGN_DEFS.europe;
+  }
+
+  return AD_CAMPAIGN_DEFS.other;
+}
+
