@@ -2927,10 +2927,11 @@ async function getLeadsInternal(forceBypassCache = false): Promise<Lead[]> {
     return dbCache.leads.data;
   }
 
-  // If forceBypassCache is explicitly requested and Cloud is available, do a direct synchronous refresh
+  // If forceBypassCache is explicitly requested and Cloud is available, do a direct fast delta sync
+  // (falls back to full scan automatically if baseline is missing or >300 leads changed since last read)
   if (forceBypassCache && checkCloudStatus()) {
     try {
-      await runCloudSyncInternal(true);
+      await runCloudSyncInternal(false, true);
       if (dbCache.leads && Array.isArray(dbCache.leads.data) && dbCache.leads.data.length > 0) {
         return dbCache.leads.data;
       }
@@ -3063,8 +3064,19 @@ setInterval(() => {
 // Non-blocking background sync queue state
 let isSyncingToCloud = false;
 let hasPendingCloudSync = false;
+let lastCloudSyncCheckTime = 0;
 
-async function triggerBackgroundCloudSync(forceFull = false): Promise<void> {
+export function scheduleCloudSyncCheckIfStale(minIntervalMs = 30000): void {
+  if (!checkCloudStatus() || isSyncingToCloud) return;
+  const now = Date.now();
+  if (now - lastCloudSyncCheckTime < minIntervalMs && now - lastFullLeadsSyncTime < minIntervalMs) {
+    return;
+  }
+  lastCloudSyncCheckTime = now;
+  triggerBackgroundCloudSync(false, false).catch(() => {});
+}
+
+async function triggerBackgroundCloudSync(forceFull = false, forceDeltaCheck = false): Promise<void> {
   if (isSyncingToCloud) {
     hasPendingCloudSync = true;
     return;
@@ -3074,7 +3086,7 @@ async function triggerBackgroundCloudSync(forceFull = false): Promise<void> {
   hasPendingCloudSync = false;
 
   try {
-    await runCloudSyncInternal(forceFull);
+    await runCloudSyncInternal(forceFull, forceDeltaCheck);
   } catch (err) {
     console.error('[Cloud Sync Queue] Background cloud sync execution failed:', err);
   } finally {
@@ -3087,7 +3099,7 @@ async function triggerBackgroundCloudSync(forceFull = false): Promise<void> {
   }
 }
 
-async function runCloudSyncInternal(forceFull = false): Promise<void> {
+async function runCloudSyncInternal(forceFull = false, forceDeltaCheck = false): Promise<void> {
   if (!checkCloudStatus()) return;
 
   await initializeDatabase();
@@ -3114,12 +3126,17 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
 
   try {
     const nowTime = Date.now();
-    // Only do a full 2,400+ collection scan if explicitly requested or local cache lacks baseline sync state
-    const doFullSync = forceFull || lastSyncedLeads.length === 0 || localLeads.length < 50;
+    lastCloudSyncCheckTime = nowTime;
+    // Only do a full 3,500+ collection scan if explicitly requested, baseline is missing, or delta detects a gap
+    let doFullSync = forceFull || lastSyncedLeads.length === 0 || localLeads.length < 50;
     let cloudLeads: Lead[] = [];
+    let pendingCloudSyncTimestamp = '';
 
     if (doFullSync) {
       console.log('[Firestore Background] Performing full sync of leads...');
+      const syncSnap = await runWithTimeout(getDoc(doc(db, 'metadata', 'sync')), 8000).catch(() => null);
+      const syncData = syncSnap && syncSnap.exists() ? syncSnap.data() : null;
+      pendingCloudSyncTimestamp = syncData ? String(syncData?.leads || syncData?.lastUpdatedAt || '') : '';
       const snapshot = await runWithTimeout(getDocs(collection(db, 'leads')), 25000);
       snapshot.forEach(docSnap => {
         const cloudLead = docSnap.data() as Lead;
@@ -3128,14 +3145,14 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
         }
       });
       cloudLeads.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      lastFullLeadsSyncTime = nowTime;
     } else {
       // 🛡️ Firestore Quota Shield: Check single metadata/sync document (1 document read)
       const syncDocRef = doc(db, 'metadata', 'sync');
       const syncSnap = await runWithTimeout(getDoc(syncDocRef), 8000).catch(() => null);
       const syncData = syncSnap && syncSnap.exists() ? syncSnap.data() : null;
-      const cloudSyncTimestamp = syncData ? (syncData?.leads || syncData?.lastUpdatedAt || '') : '';
+      const cloudSyncTimestamp = syncData ? String(syncData?.leads || syncData?.lastUpdatedAt || '') : '';
       const cloudPurgedAt = syncData?.purgedLeadsAt ? String(syncData.purgedLeadsAt) : '';
+      pendingCloudSyncTimestamp = cloudSyncTimestamp;
 
       if (cloudPurgedAt && cloudPurgedAt !== lastKnownCloudPurgeAt) {
         await syncPurgedLeadsFromCloud(true);
@@ -3157,13 +3174,13 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
         return prevTs === undefined || prevTs !== curTs;
       });
 
-      // If cloud timestamp has not changed AND no local unsynced leads exist, skip query!
-      if (!forceFull && !hasUnsyncedLocalChanges && cloudSyncTimestamp && cloudSyncTimestamp === lastReadLeadsTimestamp && lastSyncedLeads.length > 0) {
+      // If cloud timestamp has not changed AND no local unsynced leads exist (and not forced Refresh), skip query!
+      if (!forceFull && !forceDeltaCheck && !hasUnsyncedLocalChanges && cloudSyncTimestamp && cloudSyncTimestamp === lastReadLeadsTimestamp && lastSyncedLeads.length > 0) {
         lastFullLeadsSyncTime = nowTime;
         return;
       }
 
-      // Only query recently updated leads when metadata/sync has changed
+      // Only query recently updated leads when metadata/sync has changed or user clicked Refresh
       const q = query(
         collection(db, 'leads'),
         orderBy('updatedAt', 'desc'),
@@ -3171,28 +3188,66 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
       );
       const snapshot = await runWithTimeout(getDocs(q), 15000);
       const deltaLeads: Lead[] = [];
+      let oldestDeltaUpdatedAt = '';
       snapshot.forEach(docSnap => {
         const cloudLead = docSnap.data() as Lead;
         if (cloudLead && cloudLead.id && !purgedLeadIds.has(cloudLead.id)) {
           deltaLeads.push(cloudLead);
+          const ts = String(cloudLead.updatedAt || '');
+          if (ts && (!oldestDeltaUpdatedAt || ts < oldestDeltaUpdatedAt)) {
+            oldestDeltaUpdatedAt = ts;
+          }
         }
       });
 
-      const reconstructedMap = new Map<string, Lead>();
-      lastSyncedLeads.forEach(l => {
-        if (l && l.id && !purgedLeadIds.has(l.id)) reconstructedMap.set(l.id, l);
-      });
-      // Do NOT seed from localLeads — only merge confirmed cloud records (lastSyncedLeads + deltaLeads)
-      // so any new/modified local lead is detected by syncAndMergeLeadsList and pushed via pendingUpload.
-      deltaLeads.forEach(c => {
-        if (c && c.id && !purgedLeadIds.has(c.id)) reconstructedMap.set(c.id, c);
-      });
-      cloudLeads = Array.from(reconstructedMap.values());
-      if (cloudSyncTimestamp) {
-        lastReadLeadsTimestamp = cloudSyncTimestamp;
+      // Compute effective watermark from lastReadLeadsTimestamp or freshest timestamp in lastSyncedLeads
+      // so a freshly restarted server with an up-to-date local snapshot stays on the fast 300-doc delta path,
+      // while a genuinely stale container (>300 updates behind) still upgrades to a full scan.
+      let effectiveWatermark = lastReadLeadsTimestamp;
+      if (!effectiveWatermark && lastSyncedLeads.length > 0) {
+        let maxSyncedTs = '';
+        for (const sl of lastSyncedLeads) {
+          const ts = String(sl.updatedAt || sl.createdAt || '');
+          if (ts > maxSyncedTs) maxSyncedTs = ts;
+        }
+        effectiveWatermark = maxSyncedTs;
       }
-      lastFullLeadsSyncTime = nowTime;
+
+      // Safety fallback: if 300 docs came back and the oldest is still newer than our effective watermark,
+      // another container wrote >300 leads while this container was asleep — upgrade to a full scan so zero leads are missed.
+      if (
+        snapshot.size >= 300 &&
+        oldestDeltaUpdatedAt &&
+        (!effectiveWatermark || oldestDeltaUpdatedAt > effectiveWatermark)
+      ) {
+        console.log('[Firestore Background] Delta window saturated (>300 updates since last sync); upgrading to full scan...');
+        doFullSync = true;
+        const fullSnap = await runWithTimeout(getDocs(collection(db, 'leads')), 25000);
+        const fullLeads: Lead[] = [];
+        fullSnap.forEach(docSnap => {
+          const cloudLead = docSnap.data() as Lead;
+          if (cloudLead && cloudLead.id && !purgedLeadIds.has(cloudLead.id)) {
+            fullLeads.push(cloudLead);
+          }
+        });
+        fullLeads.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        cloudLeads = fullLeads;
+      } else {
+        const reconstructedMap = new Map<string, Lead>();
+        lastSyncedLeads.forEach(l => {
+          if (l && l.id && !purgedLeadIds.has(l.id)) reconstructedMap.set(l.id, l);
+        });
+        // Do NOT seed from localLeads — only merge confirmed cloud records (lastSyncedLeads + deltaLeads)
+        // so any new/modified local lead is detected by syncAndMergeLeadsList and pushed via pendingUpload.
+        deltaLeads.forEach(c => {
+          if (c && c.id && !purgedLeadIds.has(c.id)) reconstructedMap.set(c.id, c);
+        });
+        cloudLeads = Array.from(reconstructedMap.values());
+      }
     }
+
+    let uploadedPendingCount = 0;
+    let uploadSucceeded = true;
 
     if (cloudLeads.length > 0) {
       const pendingUpload = await dbMutex.run(async () => {
@@ -3212,39 +3267,62 @@ async function runCloudSyncInternal(forceFull = false): Promise<void> {
         return { pending: mergeResult.pendingUpload, finalLeads: normalized };
       });
 
+      // Only advance sync watermarks AFTER dbCache.leads has been safely updated inside the mutex
+      lastFullLeadsSyncTime = nowTime;
+      if (pendingCloudSyncTimestamp) {
+        lastReadLeadsTimestamp = pendingCloudSyncTimestamp;
+      }
+
       // Push pending uploads in chunks of 50 with rate-limiting
       if (pendingUpload.pending.length > 0) {
         console.log(`[Firestore Background] Uploading ${pendingUpload.pending.length} pending leads...`);
         markLeadsDirtyBulk(pendingUpload.pending.map(l => l.id));
         const CHUNK_SIZE = 50;
-        for (let i = 0; i < pendingUpload.pending.length; i += CHUNK_SIZE) {
-          const chunk = pendingUpload.pending.slice(i, i + CHUNK_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach(l => {
-            const docRef = doc(db, 'leads', l.id);
-            batch.set(docRef, sanitizeLeadForFirestore(l), { merge: true });
-          });
-          await runWithTimeout(batch.commit(), 15000);
-          clearLeadsDirtyBulk(chunk.map(l => l.id));
-          if (i + CHUNK_SIZE < pendingUpload.pending.length) {
-            await new Promise(r => setTimeout(r, 200));
+        try {
+          for (let i = 0; i < pendingUpload.pending.length; i += CHUNK_SIZE) {
+            const chunk = pendingUpload.pending.slice(i, i + CHUNK_SIZE);
+            const batch = writeBatch(db);
+            chunk.forEach(l => {
+              const docRef = doc(db, 'leads', l.id);
+              batch.set(docRef, sanitizeLeadForFirestore(l), { merge: true });
+            });
+            await runWithTimeout(batch.commit(), 15000);
+            clearLeadsDirtyBulk(chunk.map(l => l.id));
+            uploadedPendingCount += chunk.length;
+            if (i + CHUNK_SIZE < pendingUpload.pending.length) {
+              await new Promise(r => setTimeout(r, 200));
+            }
           }
+        } catch (uploadErr: any) {
+          uploadSucceeded = false;
+          console.warn('[Firestore Background] Pending upload interrupted; dirty leads retained for retry:', uploadErr?.message || uploadErr);
+          handleCloudError('Background Pending Upload', uploadErr);
         }
       }
 
       // Only mark DATA_FILE_SYNCED after pending uploads actually committed to Firestore
-      setSyncedLeadsSnapshot(pendingUpload.finalLeads);
+      if (uploadSucceeded) {
+        setSyncedLeadsSnapshot(pendingUpload.finalLeads);
+      }
 
       // Repair any corrupted international +91 numbers newly pulled from Cloud Firestore
       healCorruptedInternationalPhones().catch(() => {});
     } else {
+      lastFullLeadsSyncTime = nowTime;
+      if (pendingCloudSyncTimestamp) {
+        lastReadLeadsTimestamp = pendingCloudSyncTimestamp;
+      }
       // Delta query found 0 new updates in cloud - database is already synchronized!
       console.log('[Firestore Background] Cloud leads are fully up to date.');
     }
 
-    const newTimestamp = await markDatabaseUpdated('leads');
-    if (newTimestamp) {
-      lastReadLeadsTimestamp = newTimestamp;
+    // Only bump metadata/sync when THIS server actually uploaded new/updated leads to Firestore.
+    // Avoids unnecessary writes and cross-container timestamp ping-pong between Dev and Live.
+    if (uploadedPendingCount > 0 && uploadSucceeded) {
+      const newTimestamp = await markDatabaseUpdated('leads');
+      if (newTimestamp) {
+        lastReadLeadsTimestamp = newTimestamp;
+      }
     }
   } catch (err: any) {
     console.warn('[Firestore Background] Error during background cloud sync:', err?.message || err);

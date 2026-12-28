@@ -95,6 +95,7 @@ import {
   saveNotifications,
   mergeTasksList,
   getDatabaseVersion,
+  scheduleCloudSyncCheckIfStale,
   getLeadChangesSince,
   getLeadAuditLogs,
   getLeadArchives,
@@ -1444,6 +1445,9 @@ app.get('/api/leads/changes', async (req, res) => {
 // GET ultra-lightweight database version check (<40 bytes) to eliminate polling bandwidth & Cloud Armor rate limits
 app.get('/api/sync/version', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store');
+  // Opportunistically check Firestore metadata/sync (1 doc read max per 30s while tab is open)
+  // so separate Live and Dev server instances converge automatically without user refresh.
+  scheduleCloudSyncCheckIfStale(30000);
   res.json({
     version: getDatabaseVersion(),
     timestamp: Date.now()
