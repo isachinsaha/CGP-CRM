@@ -3180,12 +3180,33 @@ async function runCloudSyncInternal(forceFull = false, forceDeltaCheck = false):
         return;
       }
 
-      // Only query recently updated leads when metadata/sync has changed or user clicked Refresh
-      const q = query(
-        collection(db, 'leads'),
-        orderBy('updatedAt', 'desc'),
-        limit(300)
-      );
+      // Derive watermark from freshest timestamp in lastSyncedLeads (with 60s clock-skew overlap)
+      // so we read ONLY leads that actually changed instead of 300 docs on every active sync!
+      let maxSyncedTs = '';
+      for (const sl of lastSyncedLeads) {
+        const ts = String(sl.updatedAt || sl.createdAt || '');
+        if (ts > maxSyncedTs) maxSyncedTs = ts;
+      }
+      const effectiveWatermark = maxSyncedTs || lastReadLeadsTimestamp;
+      const watermarkMs = effectiveWatermark ? new Date(effectiveWatermark).getTime() : 0;
+      const useIncrementalRangeQuery = watermarkMs > 0 && !Number.isNaN(watermarkMs);
+      const safeQuerySinceIso = useIncrementalRangeQuery
+        ? new Date(Math.max(0, watermarkMs - 60000)).toISOString()
+        : '';
+
+      const q = useIncrementalRangeQuery
+        ? query(
+            collection(db, 'leads'),
+            where('updatedAt', '>', safeQuerySinceIso),
+            orderBy('updatedAt', 'asc'),
+            limit(300)
+          )
+        : query(
+            collection(db, 'leads'),
+            orderBy('updatedAt', 'desc'),
+            limit(300)
+          );
+
       const snapshot = await runWithTimeout(getDocs(q), 15000);
       const deltaLeads: Lead[] = [];
       let oldestDeltaUpdatedAt = '';
@@ -3200,27 +3221,23 @@ async function runCloudSyncInternal(forceFull = false, forceDeltaCheck = false):
         }
       });
 
-      // Compute effective watermark from lastReadLeadsTimestamp or freshest timestamp in lastSyncedLeads
-      // so a freshly restarted server with an up-to-date local snapshot stays on the fast 300-doc delta path,
-      // while a genuinely stale container (>300 updates behind) still upgrades to a full scan.
-      let effectiveWatermark = lastReadLeadsTimestamp;
-      if (!effectiveWatermark && lastSyncedLeads.length > 0) {
-        let maxSyncedTs = '';
-        for (const sl of lastSyncedLeads) {
-          const ts = String(sl.updatedAt || sl.createdAt || '');
-          if (ts > maxSyncedTs) maxSyncedTs = ts;
+      // Short-circuit: if incremental query returned 0 updated docs and no unsynced local edits exist,
+      // skip rewriting local disk cache or bumping databaseVersion.
+      if (snapshot.size === 0 && !hasUnsyncedLocalChanges && !doFullSync) {
+        lastFullLeadsSyncTime = nowTime;
+        if (cloudSyncTimestamp) {
+          lastReadLeadsTimestamp = cloudSyncTimestamp;
         }
-        effectiveWatermark = maxSyncedTs;
+        return;
       }
 
-      // Safety fallback: if 300 docs came back and the oldest is still newer than our effective watermark,
-      // another container wrote >300 leads while this container was asleep — upgrade to a full scan so zero leads are missed.
+      // Safety fallback: if 300 docs came back (meaning >=300 leads changed since our watermark),
+      // upgrade to a full scan so zero leads are ever missed.
       if (
         snapshot.size >= 300 &&
-        oldestDeltaUpdatedAt &&
-        (!effectiveWatermark || oldestDeltaUpdatedAt > effectiveWatermark)
+        (useIncrementalRangeQuery || !effectiveWatermark || (oldestDeltaUpdatedAt && oldestDeltaUpdatedAt > effectiveWatermark))
       ) {
-        console.log('[Firestore Background] Delta window saturated (>300 updates since last sync); upgrading to full scan...');
+        console.log('[Firestore Background] Delta window saturated (>=300 updates since last sync); upgrading to full scan...');
         doFullSync = true;
         const fullSnap = await runWithTimeout(getDocs(collection(db, 'leads')), 25000);
         const fullLeads: Lead[] = [];
@@ -3937,6 +3954,46 @@ export async function addLead(
 }
 
 // Atomically add a new inbound lead OR merge into an existing active lead matching the same phone (inside dbMutex)
+async function findMatchingLeadInFirestoreByPhone(phoneStr: string): Promise<Lead | null> {
+  if (!db || !checkCloudStatus() || !phoneStr) return null;
+  const variantSet = new Set<string>();
+  const parts = String(phoneStr).split(/[,;/|\n]+/);
+  for (const part of parts) {
+    const rawDigits = part.replace(/\D/g, '');
+    if (rawDigits.length < 7) continue;
+    variantSet.add(rawDigits);
+    variantSet.add(`+${rawDigits}`);
+    if (rawDigits.length >= 10) {
+      const last10 = rawDigits.slice(-10);
+      variantSet.add(last10);
+      variantSet.add(`0${last10}`);
+      variantSet.add(`91${last10}`);
+      variantSet.add(`+91${last10}`);
+      variantSet.add(`+91 ${last10}`);
+    }
+  }
+  const variants = Array.from(variantSet).slice(0, 10);
+  if (variants.length === 0) return null;
+
+  try {
+    const q = query(collection(db, 'leads'), where('phone', 'in', variants), limit(10));
+    const snap = await runWithTimeout(getDocs(q), 6000);
+    if (snap.empty) return null;
+    const candidates: Lead[] = [];
+    snap.forEach(docSnap => {
+      const d = docSnap.data() as Lead;
+      if (d && d.id && !d.isDeleted && !purgedLeadIds.has(d.id)) {
+        candidates.push({ ...d, id: docSnap.id });
+      }
+    });
+    if (candidates.length === 0) return null;
+    return findBestMatchingLeadByPhone(candidates, phoneStr);
+  } catch (err: any) {
+    console.warn('[Firestore Phone Guard] Phone lookup skipped:', err?.message || err);
+    return null;
+  }
+}
+
 export async function addOrMergeInboundLead(
   lead: Lead,
   options: { allowDeferredSync?: boolean; auditMeta?: { actor?: string; sourceView?: string } } = {}
@@ -3952,9 +4009,19 @@ export async function addOrMergeInboundLead(
     }
 
     const phoneLookup = [lead.phone, lead.alternateNo].filter(Boolean).join(',');
-    const existingByPhone = !lead.isDeleted && phoneLookup
+    let existingByPhone = !lead.isDeleted && phoneLookup
       ? findBestMatchingLeadByPhone(leads, phoneLookup)
       : null;
+
+    // Cross-container duplicate shield: if not in local RAM cache, check Firestore by phone
+    // (single-field 'in' query, 0-2 doc reads) BEFORE ever creating a brand-new CONTACT_* doc.
+    if (!existingByPhone && !lead.isDeleted && phoneLookup && checkCloudStatus()) {
+      const cloudMatch = await findMatchingLeadInFirestoreByPhone(phoneLookup);
+      if (cloudMatch) {
+        existingByPhone = cloudMatch;
+        console.log(`[Firestore Phone Guard] Prevented duplicate split! Matched existing cloud lead ${cloudMatch.id} (${cloudMatch.serialNo || 'no-serial'}, assigned=${cloudMatch.assignedTo || 'unassigned'}).`);
+      }
+    }
 
     let finalLead: Lead;
     let wasMerged = false;

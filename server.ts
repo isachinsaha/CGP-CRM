@@ -5083,7 +5083,9 @@ export async function processInboundWebhookPayload(payload: any): Promise<{ newC
           console.log(`[Webhook] Created new requesting lead ID="${result.lead.id}" for inbound phone "${result.lead.phone}".`);
         }
 
-        handleAutoReplyIfEnabled(result.lead.id, result.lead.phone, result.lead.name);
+        if (!result.merged || !hasAssignedCoordinator(result.lead)) {
+          handleAutoReplyIfEnabled(result.lead.id, result.lead.phone, result.lead.name);
+        }
       }
     }
 
